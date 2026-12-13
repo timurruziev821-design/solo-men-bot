@@ -13,14 +13,10 @@ const db = require('./db');
 const PORT = process.env.PORT || 3000;
 
 http.createServer((req, res) => {
-    if (req.url === '/health' || req.url === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Solo_Men Studios Bot is running!');
-    } else {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Not found');
-    }
-}).listen(PORT, () => {
+    console.log('HTTP ' + req.method + ' ' + req.url);
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Solo_Men Studios Bot is running!');
+}).listen(PORT, '0.0.0.0', () => {
     console.log('Health-сервер на порту ' + PORT);
 });
 
