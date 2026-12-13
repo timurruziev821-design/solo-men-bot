@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: solo-men-bot
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: CRYPTOBOT_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SUPER_ADMIN_ID
+        sync: false
+      - key: PORT
+        value: 3000
