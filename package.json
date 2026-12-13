@@ -1,11 +1,15 @@
 {
   "name": "solo-men-bot",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "description": "Solo_Men Studios Telegram bot",
   "main": "bot.js",
   "scripts": {
-    "start": "node bot.js"
+    "start": "node bot.js",
+    "check": "node --check bot.js"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.49.4",
+    "dotenv": "^16.4.5",
     "node-telegram-bot-api": "^0.66.0"
   }
 }

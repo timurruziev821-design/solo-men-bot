@@ -1,19 +1,27 @@
+require('dotenv').config();
+
 const TelegramBot = require('node-telegram-bot-api');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const db = require('./db');
 
 // =========================
-// МИНИ ВЕБ-СЕРВЕР (Render)
+// МИНИ ВЕБ-СЕРВЕР (health)
 // =========================
 
 const PORT = process.env.PORT || 3000;
 
 http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Solo_Men Studios Bot is running!');
+    if (req.url === '/health' || req.url === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Solo_Men Studios Bot is running!');
+    } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+    }
 }).listen(PORT, () => {
-    console.log('Веб-сервер на порту ' + PORT);
+    console.log('Health-сервер на порту ' + PORT);
 });
 
 // =========================
@@ -22,9 +30,36 @@ http.createServer((req, res) => {
 
 const TOKEN = process.env.BOT_TOKEN;
 const CRYPTOBOT_TOKEN = process.env.CRYPTOBOT_TOKEN;
-const SUPER_ADMIN_ID = 8447147405;
+const SUPER_ADMIN_ID = parseInt(process.env.SUPER_ADMIN_ID || '8447147405', 10);
+
+if (!TOKEN) {
+    console.error('BOT_TOKEN не задан!');
+    process.exit(1);
+}
 
 const bot = new TelegramBot(TOKEN, { polling: true });
+
+// Обёртка с перехватом ошибок отправки
+const _send = bot.sendMessage.bind(bot);
+async function safeSend(chatId, text, options) {
+    try {
+        return await _send(chatId, text, options);
+    } catch (e) {
+        console.log('sendMessage error:', e.message);
+        return null;
+    }
+}
+
+// Экранирование пользовательского текста для parse_mode HTML
+function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 console.log('Solo_Men Studios Bot запущен!');
 
 // =========================
@@ -41,17 +76,18 @@ const LOG_FILE = 'log.json';
 const ADMINS_FILE = 'admins.json';
 
 function loadJson(file) {
-    try {
-        if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch (e) { console.log('Ошибка ' + file + ':', e.message); }
-    return null;
+    return db.loadJson(file);
 }
 
 function saveJson(file, data) {
-    try {
-        fs.writeFileSync(file, JSON.stringify(data, null, 2));
-    } catch (e) { console.log('Ошибка ' + file + ':', e.message); }
+    db.saveJson(file, data);
 }
+
+db.init().then(() => {
+    console.log('Хранилище готово');
+}).catch((e) => {
+    console.error('Ошибка загрузки хранилища:', e.message);
+});
 
 function loadUsers() { return loadJson(USERS_FILE) || []; }
 function saveUsers(u) { saveJson(USERS_FILE, u); }
@@ -76,8 +112,8 @@ function loadLangs() { return loadJson(LANG_FILE) || {}; }
 function saveLangs(l) { saveJson(LANG_FILE, l); }
 
 function addLog(action, admin) {
-    const logs = loadJson(LOG_FILE) || [];
-    logs.push({ action, admin: admin || 'Админ', time: new Date().toISOString() });
+    let logs = loadJson(LOG_FILE) || [];
+    logs.push({ action: action, admin: admin || 'Админ', time: new Date().toISOString() });
     if (logs.length > 200) logs = logs.slice(-200);
     saveJson(LOG_FILE, logs);
 }
@@ -220,7 +256,9 @@ bot.setMyCommands([
     { command: 'profile', description: '👤 Мой профиль' },
     { command: 'myref', description: '🔗 Моя реф-ссылка' },
     { command: 'cancel', description: '❌ Отменить' }
-]);// =========================
+]);
+
+// =========================
 // АДМИН-ПАНЕЛЬ
 // =========================
 
@@ -273,12 +311,12 @@ function adminsMenu() {
 
 bot.onText(/^\/admin$/, (msg) => {
     if (!isAdmin(msg.chat.id)) return;
-    bot.sendMessage(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
+    safeSend(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
 });
 
 bot.onText(/^👑 Админка$/, (msg) => {
     if (!isAdmin(msg.chat.id)) return;
-    bot.sendMessage(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
+    safeSend(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
 });
 
 // =========================
@@ -289,7 +327,7 @@ bot.on('callback_query', async (query) => {
     const chatId = query.message.chat.id;
     const data = query.data;
     const userId = query.from.id;
-    const adminName = query.from.first_name || 'Админ';
+    const adminName = esc(query.from.first_name || 'Админ');
 
     // =========================
     // ЗАЯВКИ
@@ -297,12 +335,12 @@ bot.on('callback_query', async (query) => {
     if (data === 'admin_apps' && isAdmin(chatId)) {
         const apps = loadApps();
         if (apps.length === 0) {
-            bot.answerCallbackQuery(query.id, { text: 'Заявок нет' });
-            bot.sendMessage(chatId, '📭 <b>Пока нет заявок.</b>', { parse_mode: 'HTML', ...adminMenu() });
+            bot.answerCallbackQuery(query.id, { text: 'Заявок нет' }).catch(() => {});
+            safeSend(chatId, '📭 <b>Пока нет заявок.</b>', { parse_mode: 'HTML', ...adminMenu() });
             return;
         }
-        bot.answerCallbackQuery(query.id, { text: 'Заявки' });
-        bot.sendMessage(chatId, '📋 <b>ЗАЯВОК: ' + apps.length + '</b>', { parse_mode: 'HTML' });
+        bot.answerCallbackQuery(query.id, { text: 'Заявки' }).catch(() => {});
+        safeSend(chatId, '📋 <b>ЗАЯВОК: ' + apps.length + '</b>', { parse_mode: 'HTML' });
 
         const last = apps.slice(-5).reverse();
         for (const app of last) {
@@ -310,16 +348,16 @@ bot.on('callback_query', async (query) => {
             const statusText = app.status === 'new' ? 'Новая' : (app.status === 'work' ? 'В работе' : (app.status === 'done' ? 'Выполнено' : 'Отклонено'));
 
             const text =
-                statusEmoji + ' <b>ЗАЯВКА #' + app.id + '</b>\n\n' +
+                statusEmoji + ' <b>ЗАЯВКА #' + esc(app.id) + '</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
-                '👤 ' + app.name + '\n' +
-                '📱 ' + app.username + '\n' +
-                '🆔 <code>' + app.userId + '</code>\n' +
+                '👤 ' + esc(app.name) + '\n' +
+                '📱 ' + esc(app.username) + '\n' +
+                '🆔 <code>' + esc(app.userId) + '</code>\n' +
                 '━━━━━━━━━━━━━━\n' +
-                '🛠 <b>' + app.service + '</b>\n' +
-                '📝 ' + app.desc + '\n' +
-                '💰 ' + app.budget + '\n' +
-                '📞 ' + app.contact + '\n' +
+                '🛠 <b>' + esc(app.service) + '</b>\n' +
+                '📝 ' + esc(app.desc) + '\n' +
+                '💰 ' + esc(app.budget) + '\n' +
+                '📞 ' + esc(app.contact) + '\n' +
                 '━━━━━━━━━━━━━━\n' +
                 '📊 <b>' + statusText + '</b>';
 
@@ -337,7 +375,7 @@ bot.on('callback_query', async (query) => {
                 ]);
             }
 
-            bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } }).catch(() => {});
+            safeSend(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
         }
         return;
     }
@@ -351,7 +389,7 @@ bot.on('callback_query', async (query) => {
         const appId = parts[2];
         const apps = loadApps();
         const app = apps.find(a => a.id === appId);
-        if (!app) { bot.answerCallbackQuery(query.id, { text: '❌' }); return; }
+        if (!app) { bot.answerCallbackQuery(query.id, { text: '❌' }).catch(() => {}); return; }
 
         if (!app.history) app.history = [];
         const now = new Date().toLocaleString('ru-RU');
@@ -362,13 +400,13 @@ bot.on('callback_query', async (query) => {
             saveApps(apps);
 
             bot.editMessageText(
-                '🔨 <b>ЗАЯВКА #' + appId + '</b>\n\n' +
+                '🔨 <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
-                '👤 ' + app.name + '\n' +
-                '📱 ' + app.username + '\n' +
-                '🛠 ' + app.service + '\n' +
-                '💰 ' + app.budget + '\n' +
-                '📞 ' + app.contact + '\n' +
+                '👤 ' + esc(app.name) + '\n' +
+                '📱 ' + esc(app.username) + '\n' +
+                '🛠 ' + esc(app.service) + '\n' +
+                '💰 ' + esc(app.budget) + '\n' +
+                '📞 ' + esc(app.contact) + '\n' +
                 '━━━━━━━━━━━━━━\n' +
                 '📊 <b>В РАБОТЕ</b>\n' +
                 '👤 Взял: ' + adminName + '\n' +
@@ -376,8 +414,8 @@ bot.on('callback_query', async (query) => {
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '🔨 В работе' });
-            bot.sendMessage(app.userId, '🔨 <b>Твоя заявка #' + appId + ' принята в работу!</b>', { parse_mode: 'HTML' }).catch(() => {});
+            bot.answerCallbackQuery(query.id, { text: '🔨 В работе' }).catch(() => {});
+            safeSend(app.userId, '🔨 <b>Твоя заявка #' + esc(appId) + ' принята в работу!</b>', { parse_mode: 'HTML' });
             addLog('Заявка #' + appId + ' → В работу', adminName);
 
         } else if (action === 'status_done') {
@@ -386,13 +424,13 @@ bot.on('callback_query', async (query) => {
             saveApps(apps);
 
             bot.editMessageText(
-                '✅ <b>ЗАЯВКА #' + appId + '</b>\n\n' +
+                '✅ <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
-                '👤 ' + app.name + '\n' +
-                '📱 ' + app.username + '\n' +
-                '🛠 ' + app.service + '\n' +
-                '💰 ' + app.budget + '\n' +
-                '📞 ' + app.contact + '\n' +
+                '👤 ' + esc(app.name) + '\n' +
+                '📱 ' + esc(app.username) + '\n' +
+                '🛠 ' + esc(app.service) + '\n' +
+                '💰 ' + esc(app.budget) + '\n' +
+                '📞 ' + esc(app.contact) + '\n' +
                 '━━━━━━━━━━━━━━\n' +
                 '📊 <b>ВЫПОЛНЕНО</b>\n' +
                 '👤 Выполнил: ' + adminName + '\n' +
@@ -400,8 +438,8 @@ bot.on('callback_query', async (query) => {
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '✅ Выполнено' });
-            bot.sendMessage(app.userId, '✅ <b>Твоя заявка #' + appId + ' выполнена!</b>\n\n💚 Спасибо за заказ!', { parse_mode: 'HTML' }).catch(() => {});
+            bot.answerCallbackQuery(query.id, { text: '✅ Выполнено' }).catch(() => {});
+            safeSend(app.userId, '✅ <b>Твоя заявка #' + esc(appId) + ' выполнена!</b>\n\n💚 Спасибо за заказ!', { parse_mode: 'HTML' });
             addLog('Заявка #' + appId + ' → Выполнено', adminName);
 
         } else if (action === 'status_reject') {
@@ -410,17 +448,17 @@ bot.on('callback_query', async (query) => {
             saveApps(apps);
 
             bot.editMessageText(
-                '❌ <b>ЗАЯВКА #' + appId + '</b>\n\n' +
-                '👤 ' + app.name + '\n' +
-                '📱 ' + app.username + '\n' +
-                '🛠 ' + app.service + '\n\n' +
+                '❌ <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
+                '👤 ' + esc(app.name) + '\n' +
+                '📱 ' + esc(app.username) + '\n' +
+                '🛠 ' + esc(app.service) + '\n\n' +
                 '📊 <b>ОТКЛОНЕНО</b>\n' +
                 '👤 Отклонил: ' + adminName + '\n' +
                 '🕐 ' + now,
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '❌ Отклонено' });
+            bot.answerCallbackQuery(query.id, { text: '❌ Отклонено' }).catch(() => {});
             addLog('Заявка #' + appId + ' → Отклонено', adminName);
         }
         return;
@@ -432,8 +470,8 @@ bot.on('callback_query', async (query) => {
     if (data.startsWith('reply_') && isAdmin(chatId)) {
         const clientId = data.replace('reply_', '');
         userStates[chatId] = { step: 'admin_reply', clientId: clientId };
-        bot.answerCallbackQuery(query.id, { text: 'Напиши ответ' });
-        bot.sendMessage(chatId, '💬 <b>Напиши ответ клиенту</b> (ID: <code>' + clientId + '</code>):\n\n/cancel — отмена', { parse_mode: 'HTML' });
+        bot.answerCallbackQuery(query.id, { text: 'Напиши ответ' }).catch(() => {});
+        safeSend(chatId, '💬 <b>Напиши ответ клиенту</b> (ID: <code>' + esc(clientId) + '</code>):\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
 
@@ -441,45 +479,45 @@ bot.on('callback_query', async (query) => {
     // ПРОМОКОДЫ
     // =========================
     if (data === 'admin_promos' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Промокоды' });
-        bot.sendMessage(chatId, '🎁 <b>УПРАВЛЕНИЕ ПРОМОКОДАМИ</b>', { parse_mode: 'HTML', ...promosMenu() });
+        bot.answerCallbackQuery(query.id, { text: 'Промокоды' }).catch(() => {});
+        safeSend(chatId, '🎁 <b>УПРАВЛЕНИЕ ПРОМОКОДАМИ</b>', { parse_mode: 'HTML', ...promosMenu() });
         return;
     }
 
     if (data === 'promo_create' && isAdmin(chatId)) {
         userStates[chatId] = { step: 'promo_code' };
-        bot.answerCallbackQuery(query.id, { text: 'Создание' });
-        bot.sendMessage(chatId, '➕ <b>СОЗДАНИЕ ПРОМОКОДА</b>\n\n<b>Шаг 1 из 2</b>\n\nНапиши КОД (например: BOBR10)\n\n/cancel — отмена', { parse_mode: 'HTML' });
+        bot.answerCallbackQuery(query.id, { text: 'Создание' }).catch(() => {});
+        safeSend(chatId, '➕ <b>СОЗДАНИЕ ПРОМОКОДА</b>\n\n<b>Шаг 1 из 2</b>\n\nНапиши КОД (например: BOBR10)\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
 
     if (data === 'promo_list' && isAdmin(chatId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Список' });
+        bot.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
         if (keys.length === 0) {
-            bot.sendMessage(chatId, '📭 Нет промокодов.', promosMenu());
+            safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
         }
         let text = '🎁 <b>ПРОМОКОДЫ</b>\n\n━━━━━━━━━━━━━━\n';
         keys.forEach(c => {
-            text += '🔹 <b>' + c + '</b> — ' + promos[c].discount + '% (исп: ' + promos[c].uses + ')\n';
+            text += '🔹 <b>' + esc(c) + '</b> — ' + esc(promos[c].discount) + '% (исп: ' + esc(promos[c].uses) + ')\n';
         });
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...promosMenu() });
+        safeSend(chatId, text, { parse_mode: 'HTML', ...promosMenu() });
         return;
     }
 
     if (data === 'promo_del_list' && isAdmin(chatId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Удаление' });
+        bot.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
         if (keys.length === 0) {
-            bot.sendMessage(chatId, '📭 Нет промокодов.', promosMenu());
+            safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
         }
         const buttons = keys.map(c => [{ text: '🗑 ' + c + ' (' + promos[c].discount + '%)', callback_data: 'promo_del_' + c }]);
         buttons.push([{ text: '⬅️ Назад', callback_data: 'admin_promos' }]);
-        bot.sendMessage(chatId, '🗑 <b>ВЫБЕРИ ПРОМОКОД ДЛЯ УДАЛЕНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
+        safeSend(chatId, '🗑 <b>ВЫБЕРИ ПРОМОКОД ДЛЯ УДАЛЕНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
         return;
     }
 
@@ -490,8 +528,8 @@ bot.on('callback_query', async (query) => {
             delete promos[code];
             savePromos(promos);
             addLog('Промокод удалён: ' + code, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Удалён' });
-            bot.sendMessage(chatId, '✅ Промокод <b>' + code + '</b> удалён.\n👤 ' + adminName, { parse_mode: 'HTML', ...promosMenu() });
+            bot.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
+            safeSend(chatId, '✅ Промокод <b>' + esc(code) + '</b> удалён.\n👤 ' + adminName, { parse_mode: 'HTML', ...promosMenu() });
         }
         return;
     }
@@ -499,22 +537,22 @@ bot.on('callback_query', async (query) => {
     if (data === 'promo_edit_list' && isAdmin(chatId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Редактирование' });
+        bot.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
         if (keys.length === 0) {
-            bot.sendMessage(chatId, '📭 Нет промокодов.', promosMenu());
+            safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
         }
         const buttons = keys.map(c => [{ text: '✏️ ' + c + ' (' + promos[c].discount + '%)', callback_data: 'promo_edit_' + c }]);
         buttons.push([{ text: '⬅️ Назад', callback_data: 'admin_promos' }]);
-        bot.sendMessage(chatId, '✏️ <b>ВЫБЕРИ ПРОМОКОД ДЛЯ РЕДАКТИРОВАНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
+        safeSend(chatId, '✏️ <b>ВЫБЕРИ ПРОМОКОД ДЛЯ РЕДАКТИРОВАНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
         return;
     }
 
     if (data.startsWith('promo_edit_') && isAdmin(chatId)) {
         const code = data.replace('promo_edit_', '');
         userStates[chatId] = { step: 'promo_edit_discount', promoCode: code };
-        bot.answerCallbackQuery(query.id, { text: 'Редактирование' });
-        bot.sendMessage(chatId, '✏️ <b>РЕДАКТИРОВАНИЕ ' + code + '</b>\n\nНапиши новую скидку в % (1–100):\n\n/cancel — отмена', { parse_mode: 'HTML' });
+        bot.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
+        safeSend(chatId, '✏️ <b>РЕДАКТИРОВАНИЕ ' + esc(code) + '</b>\n\nНапиши новую скидку в % (1–100):\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
 
@@ -522,31 +560,31 @@ bot.on('callback_query', async (query) => {
     // АДМИНЫ
     // =========================
     if (data === 'admin_admins' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Админы' });
-        bot.sendMessage(chatId, '👥 <b>УПРАВЛЕНИЕ АДМИНАМИ</b>\n\n<i>Только супер-админ может добавлять/удалять:</i>', { parse_mode: 'HTML', ...adminsMenu() });
+        bot.answerCallbackQuery(query.id, { text: 'Админы' }).catch(() => {});
+        safeSend(chatId, '👥 <b>УПРАВЛЕНИЕ АДМИНАМИ</b>\n\n<i>Только супер-админ может добавлять/удалять:</i>', { parse_mode: 'HTML', ...adminsMenu() });
         return;
     }
 
     if (data === 'admin_list' && isAdmin(chatId)) {
         const admins = loadAdmins();
-        bot.answerCallbackQuery(query.id, { text: 'Список' });
+        bot.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
         let text = '👥 <b>СПИСОК АДМИНОВ</b> (' + admins.length + '):\n\n━━━━━━━━━━━━━━\n';
         admins.forEach((id, i) => {
             const mark = id === SUPER_ADMIN_ID ? ' 👑 (супер)' : '';
-            text += (i + 1) + '. 🆔 <code>' + id + '</code>' + mark + '\n';
+            text += (i + 1) + '. 🆔 <code>' + esc(id) + '</code>' + mark + '\n';
         });
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...adminsMenu() });
+        safeSend(chatId, text, { parse_mode: 'HTML', ...adminsMenu() });
         return;
     }
 
     if (data === 'admin_add' && isAdmin(chatId)) {
         if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' });
+            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
         userStates[chatId] = { step: 'admin_add_id' };
-        bot.answerCallbackQuery(query.id, { text: 'Добавление' });
-        bot.sendMessage(chatId,
+        bot.answerCallbackQuery(query.id, { text: 'Добавление' }).catch(() => {});
+        safeSend(chatId,
             '➕ <b>ДОБАВЛЕНИЕ АДМИНА</b>\n\n' +
             'Отправь ID пользователя (только цифры).\n\n' +
             '⚠️ <i>Username не подойдёт — только цифры!</i>\n' +
@@ -559,24 +597,24 @@ bot.on('callback_query', async (query) => {
 
     if (data === 'admin_del_list' && isAdmin(chatId)) {
         if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' });
+            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
         const admins = loadAdmins().filter(id => id !== SUPER_ADMIN_ID);
-        bot.answerCallbackQuery(query.id, { text: 'Удаление' });
+        bot.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
         if (admins.length === 0) {
-            bot.sendMessage(chatId, '📭 Нет других админов (кроме тебя).', adminsMenu());
+            safeSend(chatId, '📭 Нет других админов (кроме тебя).', adminsMenu());
             return;
         }
         const buttons = admins.map(id => [{ text: '🗑 ' + id, callback_data: 'admin_del_' + id }]);
         buttons.push([{ text: '⬅️ Назад', callback_data: 'admin_admins' }]);
-        bot.sendMessage(chatId, '🗑 <b>ВЫБЕРИ АДМИНА ДЛЯ УДАЛЕНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
+        safeSend(chatId, '🗑 <b>ВЫБЕРИ АДМИНА ДЛЯ УДАЛЕНИЯ:</b>', { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
         return;
     }
 
     if (data.startsWith('admin_del_') && isAdmin(chatId)) {
         if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' });
+            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
         const delId = parseInt(data.replace('admin_del_', ''));
@@ -585,10 +623,10 @@ bot.on('callback_query', async (query) => {
             admins = admins.filter(id => id !== delId);
             saveAdmins(admins);
             addLog('Админ удалён: ' + delId, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Удалён' });
-            bot.sendMessage(chatId, '✅ Админ <code>' + delId + '</code> удалён.', { parse_mode: 'HTML', ...adminsMenu() });
+            bot.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
+            safeSend(chatId, '✅ Админ <code>' + esc(delId) + '</code> удалён.', { parse_mode: 'HTML', ...adminsMenu() });
         } else {
-            bot.answerCallbackQuery(query.id, { text: '❌ Нельзя удалить' });
+            bot.answerCallbackQuery(query.id, { text: '❌ Нельзя удалить' }).catch(() => {});
         }
         return;
     }
@@ -598,8 +636,8 @@ bot.on('callback_query', async (query) => {
     // =========================
     if (data === 'admin_broadcast' && isAdmin(chatId)) {
         userStates[chatId] = { step: 'broadcast_text' };
-        bot.answerCallbackQuery(query.id, { text: 'Рассылка' });
-        bot.sendMessage(chatId, '📢 <b>РАССЫЛКА</b>\n\nНапиши текст:\n\n/cancel — отмена', { parse_mode: 'HTML' });
+        bot.answerCallbackQuery(query.id, { text: 'Рассылка' }).catch(() => {});
+        safeSend(chatId, '📢 <b>РАССЫЛКА</b>\n\nНапиши текст:\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
 
@@ -622,12 +660,12 @@ bot.on('callback_query', async (query) => {
         if (logs.length > 0) {
             logText = '\n\n📜 <b>Последние действия:</b>\n';
             logs.slice(-5).reverse().forEach(l => {
-                logText += '• ' + l.admin + ' — ' + l.action + '\n';
+                logText += '• ' + esc(l.admin) + ' — ' + esc(l.action) + '\n';
             });
         }
 
-        bot.answerCallbackQuery(query.id, { text: 'Статистика' });
-        bot.sendMessage(chatId,
+        bot.answerCallbackQuery(query.id, { text: 'Статистика' }).catch(() => {});
+        safeSend(chatId,
             '📊 <b>СТАТИСТИКА SOLO_MEN</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
             '👥 Пользователей: <b>' + users.length + '</b>\n' +
@@ -648,32 +686,32 @@ bot.on('callback_query', async (query) => {
     // =========================
     if (data === 'admin_logs' && isAdmin(chatId)) {
         const logs = loadJson(LOG_FILE) || [];
-        bot.answerCallbackQuery(query.id, { text: 'Логи' });
+        bot.answerCallbackQuery(query.id, { text: 'Логи' }).catch(() => {});
         if (logs.length === 0) {
-            bot.sendMessage(chatId, '📭 Логов нет.', adminMenu());
+            safeSend(chatId, '📭 Логов нет.', adminMenu());
             return;
         }
         let text = '📜 <b>ПОСЛЕДНИЕ 20 ДЕЙСТВИЙ:</b>\n\n━━━━━━━━━━━━━━\n';
         logs.slice(-20).reverse().forEach(l => {
-            text += '👤 <b>' + l.admin + '</b>\n' +
-                '📌 ' + l.action + '\n' +
+            text += '👤 <b>' + esc(l.admin) + '</b>\n' +
+                '📌 ' + esc(l.action) + '\n' +
                 '🕐 ' + new Date(l.time).toLocaleString('ru-RU') + '\n\n';
         });
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...adminMenu() });
+        safeSend(chatId, text, { parse_mode: 'HTML', ...adminMenu() });
         return;
     }
 
     // =========================
     // ЗАКРЫТЬ / НАЗАД
     // =========================
-    if (data === 'admin_close') {
-        bot.answerCallbackQuery(query.id, { text: 'Закрыто' });
+    if (data === 'admin_close' && isAdmin(chatId)) {
+        bot.answerCallbackQuery(query.id, { text: 'Закрыто' }).catch(() => {});
         bot.deleteMessage(chatId, query.message.message_id).catch(() => {});
         return;
     }
 
-    if (data === 'admin_back') {
-        bot.answerCallbackQuery(query.id, { text: 'Назад' });
+    if (data === 'admin_back' && isAdmin(chatId)) {
+        bot.answerCallbackQuery(query.id, { text: 'Назад' }).catch(() => {});
         bot.editMessageText('👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', {
             chat_id: chatId,
             message_id: query.message.message_id,
@@ -688,14 +726,14 @@ bot.on('callback_query', async (query) => {
     // =========================
     if (data === 'lang_ru') {
         setLang(userId, 'ru');
-        bot.answerCallbackQuery(query.id, { text: '🇷🇺 Русский' });
-        bot.sendMessage(chatId, '✅ <b>Язык:</b> Русский', { parse_mode: 'HTML', ...mainMenu(userId) });
+        bot.answerCallbackQuery(query.id, { text: '🇷🇺 Русский' }).catch(() => {});
+        safeSend(chatId, '✅ <b>Язык:</b> Русский', { parse_mode: 'HTML', ...mainMenu(userId) });
         return;
     }
     if (data === 'lang_en') {
         setLang(userId, 'en');
-        bot.answerCallbackQuery(query.id, { text: '🇬🇧 English' });
-        bot.sendMessage(chatId, '✅ <b>Language:</b> English', { parse_mode: 'HTML', ...mainMenu(userId) });
+        bot.answerCallbackQuery(query.id, { text: '🇬🇧 English' }).catch(() => {});
+        safeSend(chatId, '✅ <b>Language:</b> English', { parse_mode: 'HTML', ...mainMenu(userId) });
         return;
     }
 
@@ -710,19 +748,21 @@ bot.on('callback_query', async (query) => {
             ticket.status = 'closed';
             saveTickets(tickets);
             addLog('Тикет закрыт: #' + ticketId, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Закрыт' });
-            bot.sendMessage(chatId, '✅ Тикет <b>#' + ticketId + '</b> закрыт.\n👤 ' + adminName, { parse_mode: 'HTML' });
+            bot.answerCallbackQuery(query.id, { text: 'Закрыт' }).catch(() => {});
+            safeSend(chatId, '✅ Тикет <b>#' + esc(ticketId) + '</b> закрыт.\n👤 ' + adminName, { parse_mode: 'HTML' });
         }
         return;
     }
-});// =========================
+});
+
+// =========================
 // /start с реферальной ссылкой
 // =========================
 
 bot.onText(/^\/start(.*)$/, (msg, match) => {
     const chatId = msg.chat.id;
     const userId = msg.from.id;
-    const name = msg.from.first_name || 'друг';
+    const name = esc(msg.from.first_name || 'друг');
     const param = (match[1] || '').trim();
 
     addUser(chatId);
@@ -737,21 +777,21 @@ bot.onText(/^\/start(.*)$/, (msg, match) => {
                 ref.invited.push(userId);
                 refs[referrerId] = ref;
                 saveRefs(refs);
-                bot.sendMessage(referrerId,
+                safeSend(referrerId,
                     '🎉 <b>ПО ТВОЕЙ ССЫЛКЕ ПРИШЁЛ ДРУГ!</b>\n\n' +
-                    '👤 ID: <code>' + userId + '</code>\n' +
+                    '👤 ID: <code>' + esc(userId) + '</code>\n' +
                     '💰 Тебе скидка <b>5%</b>!\n' +
                     '👥 Всего: <b>' + ref.invited.length + '</b>',
                     { parse_mode: 'HTML' }
-                ).catch(() => {});
-                bot.sendMessage(chatId, '🎁 <b>Ты пришёл по реферальной ссылке!</b>\n\nСкидка <b>5%</b> на первый заказ.', { parse_mode: 'HTML' });
+                );
+                safeSend(chatId, '🎁 <b>Ты пришёл по реферальной ссылке!</b>\n\nСкидка <b>5%</b> на первый заказ.', { parse_mode: 'HTML' });
             }
         }
     }
 
     const langs = loadLangs();
     if (!langs[userId]) {
-        bot.sendMessage(chatId, '🌐 <b>Выбери язык / Choose language:</b>', {
+        safeSend(chatId, '🌐 <b>Выбери язык / Choose language:</b>', {
             parse_mode: 'HTML',
             reply_markup: {
                 inline_keyboard: [
@@ -763,7 +803,7 @@ bot.onText(/^\/start(.*)$/, (msg, match) => {
         return;
     }
 
-    bot.sendMessage(chatId, t(userId, 'welcome', { name: name }), { parse_mode: 'HTML', ...mainMenu(userId) });
+    safeSend(chatId, t(userId, 'welcome', { name: name }), { parse_mode: 'HTML', ...mainMenu(userId) });
 });
 
 // =========================
@@ -779,8 +819,8 @@ bot.onText(/^👤 Профиль$/, (msg) => {
 });
 
 function showProfile(chatId, userId, firstName, username) {
-    const name = firstName || 'Не указано';
-    const userTag = username ? '@' + username : 'без username';
+    const name = esc(firstName || 'Не указано');
+    const userTag = username ? '@' + esc(username) : 'без username';
 
     const apps = loadApps().filter(a => a.userId === userId);
     const refs = loadRefs();
@@ -791,17 +831,17 @@ function showProfile(chatId, userId, firstName, username) {
     const workA = apps.filter(a => a.status === 'work').length;
     const doneA = apps.filter(a => a.status === 'done').length;
 
-    bot.sendMessage(chatId,
+    safeSend(chatId,
         '👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n' +
         '━━━━━━━━━━━━━━\n' +
         '📛 <b>' + name + '</b>\n' +
         '📱 ' + userTag + '\n' +
-        '🆔 <code>' + userId + '</code>\n' +
+        '🆔 <code>' + esc(userId) + '</code>\n' +
         '━━━━━━━━━━━━━━\n' +
         '📋 Заявок: <b>' + apps.length + '</b>\n' +
         '   🆕 ' + newA + ' | 🔨 ' + workA + ' | ✅ ' + doneA + '\n\n' +
         '👥 Приглашено: <b>' + myRef.invited.length + '</b>\n\n' +
-        '🔗 <b>Реф-ссылка:</b>\n<code>t.me/SoloMenStudiosBot?start=' + myRef.code + '</code>',
+        '🔗 <b>Реф-ссылка:</b>\n<code>t.me/SoloMenStudiosBot?start=' + esc(myRef.code) + '</code>',
         { parse_mode: 'HTML', ...backMenu(userId) }
     );
 }
@@ -823,10 +863,10 @@ function showRef(chatId, userId) {
     const myRef = refs[userId] || { code: 'ref_' + userId, invited: [] };
     if (!refs[userId]) { refs[userId] = myRef; saveRefs(refs); }
 
-    bot.sendMessage(chatId,
+    safeSend(chatId,
         '🔗 <b>ТВОЯ РЕФЕРАЛЬНАЯ ССЫЛКА</b>\n\n' +
         '━━━━━━━━━━━━━━\n' +
-        '<code>t.me/SoloMenStudiosBot?start=' + myRef.code + '</code>\n' +
+        '<code>t.me/SoloMenStudiosBot?start=' + esc(myRef.code) + '</code>\n' +
         '━━━━━━━━━━━━━━\n\n' +
         '📌 Отправь другу.\n' +
         '🎁 Когда он зайдёт — <b>ты получишь скидку 5%</b>.\n\n' +
@@ -840,7 +880,7 @@ function showRef(chatId, userId) {
 // =========================
 
 bot.onText(/^🌐 Язык \/ Language$/, (msg) => {
-    bot.sendMessage(msg.chat.id, '🌐 <b>Выбери язык / Choose language:</b>', {
+    safeSend(msg.chat.id, '🌐 <b>Выбери язык / Choose language:</b>', {
         parse_mode: 'HTML',
         reply_markup: {
             inline_keyboard: [
@@ -858,7 +898,7 @@ bot.onText(/^🌐 Язык \/ Language$/, (msg) => {
 bot.onText(/^💬 Написать в поддержку$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'support_msg' };
-    bot.sendMessage(chatId, t(chatId, 'supportAsk'), { parse_mode: 'HTML', ...backMenu(chatId) });
+    safeSend(chatId, t(chatId, 'supportAsk'), { parse_mode: 'HTML', ...backMenu(chatId) });
 });
 
 // =========================
@@ -867,12 +907,12 @@ bot.onText(/^💬 Написать в поддержку$/, (msg) => {
 
 bot.onText(/^🏠 Главное меню\.$/, (msg) => {
     delete userStates[msg.chat.id];
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(msg.chat.id) });
 });
 
 bot.onText(/^⬅️ Назад$/, (msg) => {
     delete userStates[msg.chat.id];
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(msg.chat.id) });
 });
 
 // =========================
@@ -882,7 +922,7 @@ bot.onText(/^⬅️ Назад$/, (msg) => {
 bot.onText(/^🎁 Ввести промокод$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'promo' };
-    bot.sendMessage(chatId, t(chatId, 'promoEnter'), { parse_mode: 'HTML', ...backMenu(chatId) });
+    safeSend(chatId, t(chatId, 'promoEnter'), { parse_mode: 'HTML', ...backMenu(chatId) });
 });
 
 // =========================
@@ -890,39 +930,39 @@ bot.onText(/^🎁 Ввести промокод$/, (msg) => {
 // =========================
 
 bot.onText(/^🌐 Сайты$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'sites'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'sites'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^🤖 Боты$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'bots'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'bots'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^📱 Приложения$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'apps'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'apps'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^🎨 Дизайн$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'design'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'design'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^💰 Прайс-лист$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'price'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'price'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^💼 Портфолио$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'portfolio'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'portfolio'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^📞 Связаться$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'contact'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'contact'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^❓ FAQ$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'faq'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'faq'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 bot.onText(/^🏛 О студии$/, (msg) => {
-    bot.sendMessage(msg.chat.id, t(msg.chat.id, 'about'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
+    safeSend(msg.chat.id, t(msg.chat.id, 'about'), { parse_mode: 'HTML', ...backMenu(msg.chat.id) });
 });
 
 // =========================
@@ -932,7 +972,7 @@ bot.onText(/^🏛 О студии$/, (msg) => {
 bot.onText(/^🧮 Калькулятор$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'calc_type' };
-    bot.sendMessage(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML', ...backMenu(chatId) });
+    safeSend(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML', ...backMenu(chatId) });
 });
 
 // =========================
@@ -942,18 +982,20 @@ bot.onText(/^🧮 Калькулятор$/, (msg) => {
 bot.onText(/^📋 Оставить заявку$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'service' };
-    bot.sendMessage(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML' });
+    safeSend(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML' });
 });
 
 bot.onText(/^\/cancel$/, (msg) => {
     const chatId = msg.chat.id;
     if (userStates[chatId]) {
         delete userStates[chatId];
-        bot.sendMessage(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(chatId) });
     } else {
-        bot.sendMessage(chatId, t(chatId, 'noActiveOrder'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        safeSend(chatId, t(chatId, 'noActiveOrder'), { parse_mode: 'HTML', ...mainMenu(chatId) });
     }
-});// =========================
+});
+
+// =========================
 // CRYPTOBOT — ОПЛАТА
 // =========================
 
@@ -1039,9 +1081,9 @@ bot.on('message', async (msg) => {
         if (promos[code] && promos[code].active) {
             promos[code].uses++;
             savePromos(promos);
-            bot.sendMessage(chatId, t(chatId, 'promoOk', { code: code, discount: promos[code].discount }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+            safeSend(chatId, t(chatId, 'promoOk', { code: esc(code), discount: promos[code].discount }), { parse_mode: 'HTML', ...mainMenu(chatId) });
         } else {
-            bot.sendMessage(chatId, t(chatId, 'promoNotFound'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+            safeSend(chatId, t(chatId, 'promoNotFound'), { parse_mode: 'HTML', ...mainMenu(chatId) });
         }
         delete userStates[chatId];
         return;
@@ -1061,13 +1103,13 @@ bot.on('message', async (msg) => {
         saveTickets(tickets);
 
         const adminText =
-            '💬 <b>НОВОЕ СООБЩЕНИЕ В ПОДДЕРЖКУ #' + ticketId + '</b>\n\n' +
+            '💬 <b>НОВОЕ СООБЩЕНИЕ В ПОДДЕРЖКУ #' + esc(ticketId) + '</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
-            '👤 ' + (msg.from.first_name || 'Клиент') + '\n' +
-            '📱 ' + (msg.from.username ? '@' + msg.from.username : 'без username') + '\n' +
-            '🆔 <code>' + userId + '</code>\n' +
+            '👤 ' + esc(msg.from.first_name || 'Клиент') + '\n' +
+            '📱 ' + esc(msg.from.username ? '@' + msg.from.username : 'без username') + '\n' +
+            '🆔 <code>' + esc(userId) + '</code>\n' +
             '━━━━━━━━━━━━━━\n' +
-            '📝 ' + text;
+            '📝 ' + esc(text);
 
         const keyboard = {
             inline_keyboard: [
@@ -1076,8 +1118,8 @@ bot.on('message', async (msg) => {
             ]
         };
 
-        bot.sendMessage(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard }).catch(() => {});
-        bot.sendMessage(chatId, t(chatId, 'supportSent'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
+        safeSend(chatId, t(chatId, 'supportSent'), { parse_mode: 'HTML', ...mainMenu(chatId) });
         delete userStates[chatId];
         return;
     }
@@ -1089,12 +1131,12 @@ bot.on('message', async (msg) => {
         const type = text.toLowerCase().trim();
         const validTypes = ['сайт', 'бот', 'приложение', 'дизайн', 'site', 'bot', 'app', 'design'];
         if (!validTypes.includes(type)) {
-            bot.sendMessage(chatId, '❌ Напиши: сайт / бот / приложение / дизайн');
+            safeSend(chatId, '❌ Напиши: сайт / бот / приложение / дизайн');
             return;
         }
         state.calcType = type;
         state.step = 'calc_complexity';
-        bot.sendMessage(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -1102,12 +1144,12 @@ bot.on('message', async (msg) => {
     if (state.step === 'calc_complexity') {
         const complexity = parseInt(text);
         if (![1, 2, 3].includes(complexity)) {
-            bot.sendMessage(chatId, '❌ Напиши 1, 2 или 3');
+            safeSend(chatId, '❌ Напиши 1, 2 или 3');
             return;
         }
         state.calcComplexity = complexity;
         state.step = 'calc_urgent';
-        bot.sendMessage(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -1115,7 +1157,7 @@ bot.on('message', async (msg) => {
     if (state.step === 'calc_urgent') {
         const urgent = parseInt(text);
         if (![1, 2, 3].includes(urgent)) {
-            bot.sendMessage(chatId, '❌ Напиши 1, 2 или 3');
+            safeSend(chatId, '❌ Напиши 1, 2 или 3');
             return;
         }
 
@@ -1134,10 +1176,10 @@ bot.on('message', async (msg) => {
 
         const urgencyText = urgent === 1 ? 'Обычная' : (urgent === 2 ? '3-5 дней' : '1-2 дня');
 
-        bot.sendMessage(chatId,
+        safeSend(chatId,
             '🧮 <b>РАСЧЁТ СТОИМОСТИ</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
-            '📋 Услуга: <b>' + state.calcType + '</b>\n' +
+            '📋 Услуга: <b>' + esc(state.calcType) + '</b>\n' +
             '⚙️ Сложность: <b>' + state.calcComplexity + '/3</b>\n' +
             '⚡ Срочность: <b>' + urgencyText + '</b>\n' +
             '━━━━━━━━━━━━━━\n\n' +
@@ -1157,21 +1199,21 @@ bot.on('message', async (msg) => {
     if (state.step === 'service') {
         state.service = text;
         state.step = 'desc';
-        bot.sendMessage(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML' });
         return;
     }
 
     if (state.step === 'desc') {
         state.desc = text;
         state.step = 'budget';
-        bot.sendMessage(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML' });
         return;
     }
 
     if (state.step === 'budget') {
         state.budget = text;
         state.step = 'contact';
-        bot.sendMessage(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -1181,8 +1223,8 @@ bot.on('message', async (msg) => {
     if (state.step === 'contact') {
         state.contact = text;
         const appId = Date.now().toString().slice(-6);
-        const fromName = msg.from.first_name || 'Не указано';
-        const fromUsername = msg.from.username ? '@' + msg.from.username : 'без username';
+        const fromName = esc(msg.from.first_name || 'Не указано');
+        const fromUsername = esc(msg.from.username ? '@' + msg.from.username : 'без username');
 
         const apps = loadApps();
         apps.push({
@@ -1194,16 +1236,16 @@ bot.on('message', async (msg) => {
         saveApps(apps);
 
         const adminText =
-            '🔥 <b>НОВАЯ ЗАЯВКА #' + appId + '</b>\n\n' +
+            '🔥 <b>НОВАЯ ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
             '👤 ' + fromName + '\n' +
             '📱 ' + fromUsername + '\n' +
-            '🆔 <code>' + userId + '</code>\n' +
+            '🆔 <code>' + esc(userId) + '</code>\n' +
             '━━━━━━━━━━━━━━\n' +
-            '🛠 <b>' + state.service + '</b>\n' +
-            '📝 ' + state.desc + '\n' +
-            '💰 ' + state.budget + '\n' +
-            '📞 ' + state.contact + '\n' +
+            '🛠 <b>' + esc(state.service) + '</b>\n' +
+            '📝 ' + esc(state.desc) + '\n' +
+            '💰 ' + esc(state.budget) + '\n' +
+            '📞 ' + esc(state.contact) + '\n' +
             '━━━━━━━━━━━━━━\n' +
             '📊 <b>НОВАЯ</b>';
 
@@ -1219,14 +1261,14 @@ bot.on('message', async (msg) => {
         };
 
         try {
-            await bot.sendMessage(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
+            await safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
 
             const amount = getPriceForService(state.service);
             if (amount > 0 && CRYPTOBOT_TOKEN) {
                 const invoice = await createInvoice(amount, 'Заявка #' + appId + ' — ' + state.service);
                 if (invoice && invoice.bot_invoice_url) {
-                    await bot.sendMessage(chatId,
-                        '🎉 <b>ЗАЯВКА #' + appId + ' ОТПРАВЛЕНА!</b>\n\n' +
+                    await safeSend(chatId,
+                        '🎉 <b>ЗАЯВКА #' + esc(appId) + ' ОТПРАВЛЕНА!</b>\n\n' +
                         '━━━━━━━━━━━━━━\n' +
                         '💳 <b>Оплата:</b> ' + amount + ' USDT\n' +
                         '━━━━━━━━━━━━━━\n\n' +
@@ -1240,36 +1282,38 @@ bot.on('message', async (msg) => {
                             }
                         }
                     );
-                    await bot.sendMessage(chatId, t(chatId, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+                    await safeSend(chatId, t(chatId, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(chatId) });
                 } else {
-                    await bot.sendMessage(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+                    await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
                 }
             } else {
-                await bot.sendMessage(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+                await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
             }
             delete userStates[chatId];
         } catch (e) {
             console.log('Ошибка:', e.message);
-            bot.sendMessage(chatId, '❌ Ошибка. Попробуй ещё раз.', mainMenu(chatId));
+            safeSend(chatId, '❌ Ошибка. Попробуй ещё раз.', mainMenu(chatId));
         }
         return;
-    }    // =========================
+    }
+
+    // =========================
     // АДМИН — ОТВЕТ КЛИЕНТУ
     // =========================
     if (state.step === 'admin_reply' && isAdmin(chatId)) {
         const clientId = state.clientId;
         try {
-            await bot.sendMessage(clientId,
+            await safeSend(clientId,
                 '💬 <b>ОТВЕТ ОТ SOLO_MEN STUDIOS</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
-                text + '\n' +
+                esc(text) + '\n' +
                 '━━━━━━━━━━━━━━',
                 { parse_mode: 'HTML' }
             );
-            bot.sendMessage(chatId, '✅ <b>Отправлено клиенту</b> <code>' + clientId + '</code>', { parse_mode: 'HTML', ...adminMenu() });
+            safeSend(chatId, '✅ <b>Отправлено клиенту</b> <code>' + esc(clientId) + '</code>', { parse_mode: 'HTML', ...adminMenu() });
             addLog('Ответ клиенту ' + clientId, msg.from.first_name || 'Админ');
         } catch (e) {
-            bot.sendMessage(chatId, '❌ Не удалось: ' + e.message);
+            safeSend(chatId, '❌ Не удалось: ' + e.message);
         }
         delete userStates[chatId];
         return;
@@ -1280,17 +1324,17 @@ bot.on('message', async (msg) => {
     // =========================
     if (state.step === 'broadcast_text' && isAdmin(chatId)) {
         const allUsers = loadUsers();
-        await bot.sendMessage(chatId, '📢 <b>Рассылка на ' + allUsers.length + ' пользователей...</b>', { parse_mode: 'HTML' });
+        await safeSend(chatId, '📢 <b>Рассылка на ' + allUsers.length + ' пользователей...</b>', { parse_mode: 'HTML' });
         let sent = 0, failed = 0;
         for (const uId of allUsers) {
             try {
-                await bot.sendMessage(uId, text, { parse_mode: 'HTML' });
-                sent++;
+                const ok = await safeSend(uId, esc(text), { parse_mode: 'HTML' });
+                if (ok) sent++; else failed++;
                 await new Promise(r => setTimeout(r, 1500));
             } catch (e) { failed++; }
         }
         addLog('Рассылка: ' + sent + '/' + allUsers.length, msg.from.first_name || 'Админ');
-        bot.sendMessage(chatId,
+        safeSend(chatId,
             '✅ <b>РАССЫЛКА ЗАВЕРШЕНА</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
             '📨 Отправлено: <b>' + sent + '</b>\n' +
@@ -1308,12 +1352,12 @@ bot.on('message', async (msg) => {
     if (state.step === 'promo_code' && isAdmin(chatId)) {
         const code = text.toUpperCase().replace(/\s/g, '');
         if (code.length < 3 || code.length > 20) {
-            bot.sendMessage(chatId, '❌ Код должен быть 3-20 символов. Попробуй снова:');
+            safeSend(chatId, '❌ Код должен быть 3-20 символов. Попробуй снова:');
             return;
         }
         state.promoCode = code;
         state.step = 'promo_discount';
-        bot.sendMessage(chatId, '➕ <b>Шаг 2 из 2</b>\n\nНапиши скидку в % (1–100):', { parse_mode: 'HTML' });
+        safeSend(chatId, '➕ <b>Шаг 2 из 2</b>\n\nНапиши скидку в % (1–100):', { parse_mode: 'HTML' });
         return;
     }
 
@@ -1321,12 +1365,12 @@ bot.on('message', async (msg) => {
     if (state.step === 'promo_discount' && isAdmin(chatId)) {
         const discount = parseInt(text);
         if (!discount || discount < 1 || discount > 100) {
-            bot.sendMessage(chatId, '❌ Введи число от 1 до 100.');
+            safeSend(chatId, '❌ Введи число от 1 до 100.');
             return;
         }
         const promos = loadPromos();
         if (promos[state.promoCode]) {
-            bot.sendMessage(chatId, '❌ Промокод с таким кодом уже существует.', promosMenu());
+            safeSend(chatId, '❌ Промокод с таким кодом уже существует.', promosMenu());
             delete userStates[chatId];
             return;
         }
@@ -1339,12 +1383,12 @@ bot.on('message', async (msg) => {
         };
         savePromos(promos);
         addLog('Промокод создан: ' + state.promoCode + ' (' + discount + '%)', msg.from.first_name || 'Админ');
-        bot.sendMessage(chatId,
+        safeSend(chatId,
             '✅ <b>ПРОМОКОД СОЗДАН</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
-            '🎁 Код: <b>' + state.promoCode + '</b>\n' +
+            '🎁 Код: <b>' + esc(state.promoCode) + '</b>\n' +
             '💰 Скидка: <b>' + discount + '%</b>\n' +
-            '👤 Создал: ' + (msg.from.first_name || 'Админ') + '\n' +
+            '👤 Создал: ' + esc(msg.from.first_name || 'Админ') + '\n' +
             '━━━━━━━━━━━━━━',
             { parse_mode: 'HTML', ...promosMenu() }
         );
@@ -1358,7 +1402,7 @@ bot.on('message', async (msg) => {
     if (state.step === 'promo_edit_discount' && isAdmin(chatId)) {
         const discount = parseInt(text);
         if (!discount || discount < 1 || discount > 100) {
-            bot.sendMessage(chatId, '❌ Введи число от 1 до 100.');
+            safeSend(chatId, '❌ Введи число от 1 до 100.');
             return;
         }
         const promos = loadPromos();
@@ -1366,14 +1410,14 @@ bot.on('message', async (msg) => {
             promos[state.promoCode].discount = discount;
             savePromos(promos);
             addLog('Промокод ' + state.promoCode + ' → ' + discount + '%', msg.from.first_name || 'Админ');
-            bot.sendMessage(chatId,
+            safeSend(chatId,
                 '✅ <b>ПРОМОКОД ОБНОВЛЁН</b>\n\n' +
-                '🎁 ' + state.promoCode + ' → <b>' + discount + '%</b>\n' +
-                '👤 ' + (msg.from.first_name || 'Админ'),
+                '🎁 ' + esc(state.promoCode) + ' → <b>' + discount + '%</b>\n' +
+                '👤 ' + esc(msg.from.first_name || 'Админ'),
                 { parse_mode: 'HTML', ...promosMenu() }
             );
         } else {
-            bot.sendMessage(chatId, '❌ Промокод не найден.', promosMenu());
+            safeSend(chatId, '❌ Промокод не найден.', promosMenu());
         }
         delete userStates[chatId];
         return;
@@ -1384,27 +1428,27 @@ bot.on('message', async (msg) => {
     // =========================
     if (state.step === 'admin_add_id' && isAdmin(chatId)) {
         if (!isSuperAdmin(chatId)) {
-            bot.sendMessage(chatId, '❌ Только супер-админ может добавлять.');
+            safeSend(chatId, '❌ Только супер-админ может добавлять.');
             delete userStates[chatId];
             return;
         }
         const newId = parseInt(text.trim());
         if (!newId || isNaN(newId) || newId < 100000) {
-            bot.sendMessage(chatId, '❌ Введи корректный ID (только цифры, от 100000).');
+            safeSend(chatId, '❌ Введи корректный ID (только цифры, от 100000).');
             return;
         }
         const admins = loadAdmins();
         if (admins.includes(newId)) {
-            bot.sendMessage(chatId, '❌ Этот ID уже админ.', adminsMenu());
+            safeSend(chatId, '❌ Этот ID уже админ.', adminsMenu());
             delete userStates[chatId];
             return;
         }
         admins.push(newId);
         saveAdmins(admins);
         addLog('Админ добавлен: ' + newId, msg.from.first_name || 'Супер-админ');
-        bot.sendMessage(chatId,
+        safeSend(chatId,
             '✅ <b>АДМИН ДОБАВЛЕН</b>\n\n' +
-            '🆔 <code>' + newId + '</code>\n\n' +
+            '🆔 <code>' + esc(newId) + '</code>\n\n' +
             '📌 Теперь у него есть доступ к <b>👑 Админке</b>.',
             { parse_mode: 'HTML', ...adminsMenu() }
         );

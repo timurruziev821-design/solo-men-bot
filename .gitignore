@@ -1,0 +1,13 @@
+node_modules/
+.env
+*.log
+users.json
+promos.json
+applications.json
+referrals.json
+tickets.json
+langs.json
+log.json
+admins.json
+backups/
+.DS_Store
