@@ -352,6 +352,150 @@ function sendCalcResult(chatId, state, urgent) {
     delete userStates[chatId];
 }
 
+// =========================
+// ПОНИМАНИЕ ОБЫЧНОГО ТЕКСТА
+// =========================
+
+function isCancelText(text) {
+    return /^(отмена|отменить|стоп|cancel|\/cancel)$/i.test(String(text).trim());
+}
+
+function detectService(text) {
+    const s = String(text).toLowerCase();
+    if (/сайт|лендинг|визитк|магазин|интернет-магазин|веб|страничк|site|website|landing/.test(s)) return 'сайт';
+    if (/бот|chat.?bot|telegram.?бот|тг.?бот|\bbot\b/.test(s)) return 'бот';
+    if (/приложени|android|андроид|pwa|\bapp\b/.test(s)) return 'приложение';
+    if (/дизайн|логотип|баннер|обложк|презентаци|design/.test(s)) return 'дизайн';
+    return null;
+}
+
+function detectBudget(text) {
+    const s = String(text).toLowerCase().replace(/[\s ]/g, '');
+    let m = s.match(/(\d+(?:\.\d+)?)\s*(?:тыс|тысяч|к)/);
+    if (m) return Math.round(parseFloat(m[1]) * 1000).toLocaleString('ru-RU') + ' ₽';
+    m = s.match(/(\d{4,})/);
+    if (m) return parseInt(m[1], 10).toLocaleString('ru-RU') + ' ₽';
+    m = s.match(/(\d+)\s*(?:₽|руб)/);
+    if (m) return parseInt(m[1], 10).toLocaleString('ru-RU') + ' ₽';
+    return null;
+}
+
+function detectContact(text) {
+    const s = String(text);
+    const tg = s.match(/@[A-Za-z0-9_]{3,32}/);
+    if (tg) return tg[0];
+    const phone = s.match(/(?:\+7|8)[\d\s\-()]{9,}/);
+    if (phone) return phone[0].trim();
+    return null;
+}
+
+function shortServiceOnly(text) {
+    return /^(сайт|бот|приложение|дизайн|site|bot|app|design|лендинг)$/i.test(String(text).trim());
+}
+
+function fillOrderFromText(state, text) {
+    const clean = String(text).trim();
+    const service = detectService(clean);
+    const budget = detectBudget(clean);
+    const contact = detectContact(clean);
+
+    if (service && !state.service) state.service = service;
+    if (budget && !state.budget) state.budget = budget;
+    if (contact && !state.contact) state.contact = contact;
+
+    if (!state.desc && clean.length > 4 && !shortServiceOnly(clean)) {
+        let desc = clean;
+        if (contact) desc = desc.replace(contact, '');
+        desc = desc.replace(/\s+/g, ' ').trim();
+        if (desc.length > 3) state.desc = desc;
+    }
+    return state;
+}
+
+function missingOrderPrompt(state) {
+    if (!state.service) return 'Что нужно сделать? Напиши: сайт / бот / приложение / дизайн.';
+    if (!state.desc) return 'Опиши задачу своими словами — например: «нужен лендинг для барбершопа с онлайн-записью».';
+    if (!state.budget) return 'Какой примерный бюджет? Например: 15 000 ₽ или 15к.';
+    if (!state.contact) return 'Оставь контакт: Telegram (@username) или номер телефона.';
+    return null;
+}
+
+async function finishOrder(chatId, userId, state, contactValue, fromName, fromUsername) {
+    const nowMs = Date.now();
+    const last = lastOrderAt.get(userId) || 0;
+    if (nowMs - last < 60000) {
+        safeSend(chatId, '⏳ Не отправляй заявки слишком часто. Подожди минуту, жи есть.');
+        return;
+    }
+    lastOrderAt.set(userId, nowMs);
+
+    const appId = nowMs.toString().slice(-6);
+    const name = esc(fromName || 'Не указано');
+    const username = esc(fromUsername ? '@' + fromUsername : 'без username');
+    const contact = esc(contactValue || 'не указано');
+
+    const apps = loadApps();
+    apps.push({
+        id: appId, userId,
+        name: name, username: username,
+        service: esc(state.service), desc: esc(state.desc), budget: esc(state.budget),
+        contact: contact, status: 'new', created: new Date().toISOString(),
+        history: []
+    });
+    saveApps(apps);
+
+    const adminText =
+        '🔥 <b>НОВАЯ ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
+        '━━━━━━━━━━━━━━\n' +
+        '👤 ' + name + '\n' +
+        '📱 ' + username + '\n' +
+        '🆔 <code>' + esc(userId) + '</code>\n' +
+        '━━━━━━━━━━━━━━\n' +
+        '🛠 <b>' + esc(state.service) + '</b>\n' +
+        '📝 ' + esc(state.desc) + '\n' +
+        '💰 ' + esc(state.budget) + '\n' +
+        '📞 ' + contact + '\n' +
+        '━━━━━━━━━━━━━━\n' +
+        '📊 <b>НОВАЯ</b>';
+
+    const keyboard = {
+        inline_keyboard: [
+            [
+                { text: '🔨 В работу', callback_data: 'status_work_' + appId },
+                { text: '✅ Выполнено', callback_data: 'status_done_' + appId }
+            ],
+            [{ text: '💬 Написать клиенту', callback_data: 'reply_' + userId }],
+            [{ text: '❌ Отклонить', callback_data: 'status_reject_' + appId }]
+        ]
+    };
+
+    await safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
+
+    const amount = getPriceForService(state.service);
+    if (amount > 0 && CRYPTOBOT_TOKEN) {
+        const invoice = await createInvoice(amount, 'Заявка #' + appId + ' — ' + state.service);
+        if (invoice && invoice.bot_invoice_url) {
+            await safeSend(chatId,
+                '🎉 <b>ЗАЯВКА #' + esc(appId) + ' ОТПРАВЛЕНА!</b>\n\n' +
+                '━━━━━━━━━━━━━━\n' +
+                '💳 <b>Оплата:</b> ' + amount + ' USDT\n' +
+                '━━━━━━━━━━━━━━\n\n' +
+                '👇 Нажми кнопку чтобы оплатить:',
+                {
+                    parse_mode: 'HTML',
+                    reply_markup: { inline_keyboard: [[{ text: '💳 Оплатить ' + amount + ' USDT', url: invoice.bot_invoice_url }]] }
+                }
+            );
+            await safeSend(chatId, t(chatId, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        } else {
+            await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        }
+    } else {
+        await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+    }
+    delete userStates[chatId];
+}
+
 const userStates = {};
 const lastOrderAt = new Map();
 
@@ -495,7 +639,7 @@ bot.on('callback_query', async (query) => {
         const type = data.replace('calc_type_', '');
         userStates[chatId] = { step: 'calc_complexity', calcType: type };
         bot.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
-        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -507,7 +651,7 @@ bot.on('callback_query', async (query) => {
         if (state.step === 'calc_complexity') {
             state.calcComplexity = num;
             state.step = 'calc_urgent';
-            safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+            safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML' });
         } else if (state.step === 'calc_urgent') {
             sendCalcResult(chatId, state, num);
         }
@@ -1157,7 +1301,7 @@ bot.onText(/^🏛 О студии$/, (msg) => {
 bot.onText(/^🧮 Калькулятор$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'calc_type' };
-    safeSend(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML', ...calcTypeKeyboard() });
+    safeSend(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML' });
 });
 
 // =========================
@@ -1167,7 +1311,7 @@ bot.onText(/^🧮 Калькулятор$/, (msg) => {
 bot.onText(/^📋 Оставить заявку$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'service' };
-    safeSend(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML', ...orderServiceKeyboard() });
+    safeSend(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML' });
 });
 
 bot.onText(/^\/cancel$/, (msg) => {
@@ -1257,8 +1401,19 @@ bot.on('message', async (msg) => {
 
     const text = msg.text;
 
-    if (!text || text.startsWith('/')) return;
-    if (!userStates[chatId]) return;
+    if (!text) return;
+
+    if (isCancelText(text) || text === '/cancel') {
+        delete userStates[chatId];
+        safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        return;
+    }
+
+    if (!userStates[chatId]) {
+        const service = detectService(text);
+        if (!service) return;
+        userStates[chatId] = { step: 'collect', service: service };
+    }
 
     const state = userStates[chatId];
 
@@ -1339,7 +1494,7 @@ bot.on('message', async (msg) => {
         }
         state.calcType = type;
         state.step = 'calc_complexity';
-        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -1352,7 +1507,7 @@ bot.on('message', async (msg) => {
         }
         state.calcComplexity = complexity;
         state.step = 'calc_urgent';
-        safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+        safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML' });
         return;
     }
 
@@ -1360,7 +1515,7 @@ bot.on('message', async (msg) => {
     if (state.step === 'calc_urgent') {
         const urgent = parseInt(text);
         if (![1, 2, 3].includes(urgent)) {
-            safeSend(chatId, '❌ Нажми кнопку 1, 2 или 3', calcNumberKeyboard());
+            safeSend(chatId, '❌ Напиши 1, 2 или 3');
             return;
         }
         sendCalcResult(chatId, state, urgent);
@@ -1368,113 +1523,17 @@ bot.on('message', async (msg) => {
     }
 
     // =========================
-    // ЗАЯВКА — ШАГ 1
+    // ЗАЯВКА — УМНЫЙ СБОР ИЗ ТЕКСТА
     // =========================
-    if (state.step === 'service') {
-        state.service = text;
-        state.step = 'desc';
-        safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML', ...orderDescKeyboard() });
-        return;
-    }
-
-    if (state.step === 'desc') {
-        state.desc = text;
-        state.step = 'budget';
-        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
-        return;
-    }
-
-    if (state.step === 'budget') {
-        state.budget = text;
-        state.step = 'contact';
-        safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML', ...contactKeyboard() });
-        return;
-    }
-
-    // =========================
-    // ЗАЯВКА — ФИНАЛ
-    // =========================
-    if (state.step === 'contact') {
-        const now = Date.now();
-        const last = lastOrderAt.get(userId) || 0;
-        if (now - last < 60000) {
-            safeSend(chatId, '⏳ Не отправляй заявки слишком часто. Подожди минуту, жи есть.');
+    if (['service', 'desc', 'desc_custom', 'budget', 'contact', 'collect'].includes(state.step)) {
+        fillOrderFromText(state, text);
+        state.step = 'collect';
+        const missing = missingOrderPrompt(state);
+        if (missing) {
+            safeSend(chatId, missing);
             return;
         }
-        lastOrderAt.set(userId, now);
-        state.contact = text;
-        const appId = Date.now().toString().slice(-6);
-        const fromName = esc(msg.from.first_name || 'Не указано');
-        const fromUsername = esc(msg.from.username ? '@' + msg.from.username : 'без username');
-
-        const apps = loadApps();
-        apps.push({
-            id: appId, userId, name: fromName, username: fromUsername,
-            service: state.service, desc: state.desc, budget: state.budget,
-            contact: state.contact, status: 'new', created: new Date().toISOString(),
-            history: []
-        });
-        saveApps(apps);
-
-        const adminText =
-            '🔥 <b>НОВАЯ ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '👤 ' + fromName + '\n' +
-            '📱 ' + fromUsername + '\n' +
-            '🆔 <code>' + esc(userId) + '</code>\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '🛠 <b>' + esc(state.service) + '</b>\n' +
-            '📝 ' + esc(state.desc) + '\n' +
-            '💰 ' + esc(state.budget) + '\n' +
-            '📞 ' + esc(state.contact) + '\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '📊 <b>НОВАЯ</b>';
-
-        const keyboard = {
-            inline_keyboard: [
-                [
-                    { text: '🔨 В работу', callback_data: 'status_work_' + appId },
-                    { text: '✅ Выполнено', callback_data: 'status_done_' + appId }
-                ],
-                [{ text: '💬 Написать клиенту', callback_data: 'reply_' + userId }],
-                [{ text: '❌ Отклонить', callback_data: 'status_reject_' + appId }]
-            ]
-        };
-
-        try {
-            await safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
-
-            const amount = getPriceForService(state.service);
-            if (amount > 0 && CRYPTOBOT_TOKEN) {
-                const invoice = await createInvoice(amount, 'Заявка #' + appId + ' — ' + state.service);
-                if (invoice && invoice.bot_invoice_url) {
-                    await safeSend(chatId,
-                        '🎉 <b>ЗАЯВКА #' + esc(appId) + ' ОТПРАВЛЕНА!</b>\n\n' +
-                        '━━━━━━━━━━━━━━\n' +
-                        '💳 <b>Оплата:</b> ' + amount + ' USDT\n' +
-                        '━━━━━━━━━━━━━━\n\n' +
-                        '👇 Нажми кнопку чтобы оплатить:',
-                        {
-                            parse_mode: 'HTML',
-                            reply_markup: {
-                                inline_keyboard: [[
-                                    { text: '💳 Оплатить ' + amount + ' USDT', url: invoice.bot_invoice_url }
-                                ]]
-                            }
-                        }
-                    );
-                    await safeSend(chatId, t(chatId, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(chatId) });
-                } else {
-                    await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
-                }
-            } else {
-                await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
-            }
-            delete userStates[chatId];
-        } catch (e) {
-            console.log('Ошибка:', e.message);
-            safeSend(chatId, '❌ Ошибка. Попробуй ещё раз.', mainMenu(chatId));
-        }
+        await finishOrder(chatId, userId, state, state.contact, msg.from.first_name, msg.from.username);
         return;
     }
 
