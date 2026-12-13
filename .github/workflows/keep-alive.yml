@@ -10,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping health endpoint
-        run: curl -fsS https://solo-men-bot-9b6m.onrender.com/health || true
+        run: curl -fsS https://solo-men-bot-9p6m.onrender.com/health || true
