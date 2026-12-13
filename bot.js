@@ -258,7 +258,8 @@ function orderServiceKeyboard() {
         reply_markup: {
             inline_keyboard: [
                 [{ text: '🌐 Сайт', callback_data: 'order_service_site' }, { text: '🤖 Бот', callback_data: 'order_service_bot' }],
-                [{ text: '📱 Приложение', callback_data: 'order_service_app' }, { text: '🎨 Дизайн', callback_data: 'order_service_design' }]
+                [{ text: '📱 Приложение', callback_data: 'order_service_app' }, { text: '🎨 Дизайн', callback_data: 'order_service_design' }],
+                [{ text: '❌ Отмена', callback_data: 'order_cancel' }]
             ]
         }
     };
@@ -270,7 +271,8 @@ function orderDescKeyboard() {
             inline_keyboard: [
                 [{ text: 'Лендинг', callback_data: 'order_desc_Лендинг' }, { text: 'Многостраничный', callback_data: 'order_desc_Многостраничный сайт' }],
                 [{ text: 'Интернет-магазин', callback_data: 'order_desc_Интернет-магазин' }, { text: 'Корпоративный', callback_data: 'order_desc_Корпоративный сайт' }],
-                [{ text: 'Другое (напишу)', callback_data: 'order_desc_custom' }]
+                [{ text: 'Другое (напишу)', callback_data: 'order_desc_custom' }],
+                [{ text: '❌ Отмена', callback_data: 'order_cancel' }]
             ]
         }
     };
@@ -282,7 +284,8 @@ function orderBudgetKeyboard() {
             inline_keyboard: [
                 [{ text: 'до 10 000 ₽', callback_data: 'order_budget_до 10 000' }, { text: '10 000–30 000 ₽', callback_data: 'order_budget_10 000–30 000' }],
                 [{ text: '30 000–50 000 ₽', callback_data: 'order_budget_30 000–50 000' }, { text: 'более 50 000 ₽', callback_data: 'order_budget_более 50 000' }],
-                [{ text: 'Не знаю', callback_data: 'order_budget_не знаю' }]
+                [{ text: 'Не знаю', callback_data: 'order_budget_не знаю' }],
+                [{ text: '❌ Отмена', callback_data: 'order_cancel' }]
             ]
         }
     };
@@ -303,7 +306,8 @@ function calcTypeKeyboard() {
         reply_markup: {
             inline_keyboard: [
                 [{ text: '🌐 Сайт', callback_data: 'calc_type_сайт' }, { text: '🤖 Бот', callback_data: 'calc_type_бот' }],
-                [{ text: '📱 Приложение', callback_data: 'calc_type_приложение' }, { text: '🎨 Дизайн', callback_data: 'calc_type_дизайн' }]
+                [{ text: '📱 Приложение', callback_data: 'calc_type_приложение' }, { text: '🎨 Дизайн', callback_data: 'calc_type_дизайн' }],
+                [{ text: '❌ Отмена', callback_data: 'calc_cancel' }]
             ]
         }
     };
@@ -313,7 +317,8 @@ function calcNumberKeyboard() {
     return {
         reply_markup: {
             inline_keyboard: [
-                [{ text: '1', callback_data: 'calc_num_1' }, { text: '2', callback_data: 'calc_num_2' }, { text: '3', callback_data: 'calc_num_3' }]
+                [{ text: '1', callback_data: 'calc_num_1' }, { text: '2', callback_data: 'calc_num_2' }, { text: '3', callback_data: 'calc_num_3' }],
+                [{ text: '❌ Отмена', callback_data: 'calc_cancel' }]
             ]
         }
     };
@@ -352,6 +357,7 @@ function sendCalcResult(chatId, state, urgent) {
 }
 
 const userStates = {};
+const lastOrderAt = new Map();
 
 bot.setMyCommands([
     { command: 'start', description: '🏛 Главное меню' },
@@ -432,9 +438,20 @@ bot.on('callback_query', async (query) => {
     const adminName = esc(query.from.first_name || 'Админ');
 
     // =========================
+    // ОТМЕНА
+    // =========================
+    if (data === 'order_cancel' || data === 'calc_cancel') {
+        delete userStates[chatId];
+        bot.answerCallbackQuery(query.id, { text: 'Отменено' }).catch(() => {});
+        safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(userId) });
+        return;
+    }
+
+    // =========================
     // КНОПКИ ЗАЯВКИ
     // =========================
     if (data.startsWith('order_service_') && !isAdmin(chatId)) {
+        if (!userStates[chatId]) return;
         const service = data.replace('order_service_', '');
         const names = { site: 'сайт', bot: 'бот', app: 'приложение', design: 'дизайн' };
         userStates[chatId] = { step: 'desc', service: names[service] || service };
@@ -444,6 +461,7 @@ bot.on('callback_query', async (query) => {
     }
 
     if (data === 'order_desc_custom' && !isAdmin(chatId)) {
+        if (!userStates[chatId]) return;
         userStates[chatId].step = 'desc_custom';
         bot.answerCallbackQuery(query.id, { text: 'Напиши описание' }).catch(() => {});
         safeSend(chatId, '📝 Напиши подробное описание задачи:');
@@ -451,6 +469,7 @@ bot.on('callback_query', async (query) => {
     }
 
     if (data.startsWith('order_desc_') && !isAdmin(chatId)) {
+        if (!userStates[chatId]) return;
         const desc = data.replace('order_desc_', '');
         if (userStates[chatId]) {
             userStates[chatId].desc = desc;
@@ -462,6 +481,7 @@ bot.on('callback_query', async (query) => {
     }
 
     if (data.startsWith('order_budget_') && !isAdmin(chatId)) {
+        if (!userStates[chatId]) return;
         const budget = data.replace('order_budget_', '');
         if (userStates[chatId]) {
             userStates[chatId].budget = budget;
@@ -1252,7 +1272,10 @@ bot.on('message', async (msg) => {
     if (state.step === 'promo') {
         const code = text.toUpperCase().trim();
         const promos = loadPromos();
-        if (promos[code] && promos[code].active) {
+        const promo = promos[code];
+        const expired = promo && promo.expires_at && new Date(promo.expires_at).getTime() < Date.now();
+        const exhausted = promo && promo.max_uses && promo.uses >= promo.max_uses;
+        if (promo && promo.active && !expired && !exhausted) {
             promos[code].uses++;
             savePromos(promos);
             safeSend(chatId, t(chatId, 'promoOk', { code: esc(code), discount: promos[code].discount }), { parse_mode: 'HTML', ...mainMenu(chatId) });
@@ -1376,6 +1399,13 @@ bot.on('message', async (msg) => {
     // ЗАЯВКА — ФИНАЛ
     // =========================
     if (state.step === 'contact') {
+        const now = Date.now();
+        const last = lastOrderAt.get(userId) || 0;
+        if (now - last < 60000) {
+            safeSend(chatId, '⏳ Не отправляй заявки слишком часто. Подожди минуту, жи есть.');
+            return;
+        }
+        lastOrderAt.set(userId, now);
         state.contact = text;
         const appId = Date.now().toString().slice(-6);
         const fromName = esc(msg.from.first_name || 'Не указано');
