@@ -249,6 +249,108 @@ function backMenu(userId) {
     return { reply_markup: { keyboard: [[{ text: '🏠 Главное меню.' }]], resize_keyboard: true } };
 }
 
+// =========================
+// КНОПОЧНЫЕ МЕНЮ ДЛЯ ЗАЯВКИ И КАЛЬКУЛЯТОРА
+// =========================
+
+function orderServiceKeyboard() {
+    return {
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: '🌐 Сайт', callback_data: 'order_service_site' }, { text: '🤖 Бот', callback_data: 'order_service_bot' }],
+                [{ text: '📱 Приложение', callback_data: 'order_service_app' }, { text: '🎨 Дизайн', callback_data: 'order_service_design' }]
+            ]
+        }
+    };
+}
+
+function orderDescKeyboard() {
+    return {
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: 'Лендинг', callback_data: 'order_desc_Лендинг' }, { text: 'Многостраничный', callback_data: 'order_desc_Многостраничный сайт' }],
+                [{ text: 'Интернет-магазин', callback_data: 'order_desc_Интернет-магазин' }, { text: 'Корпоративный', callback_data: 'order_desc_Корпоративный сайт' }],
+                [{ text: 'Другое (напишу)', callback_data: 'order_desc_custom' }]
+            ]
+        }
+    };
+}
+
+function orderBudgetKeyboard() {
+    return {
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: 'до 10 000 ₽', callback_data: 'order_budget_до 10 000' }, { text: '10 000–30 000 ₽', callback_data: 'order_budget_10 000–30 000' }],
+                [{ text: '30 000–50 000 ₽', callback_data: 'order_budget_30 000–50 000' }, { text: 'более 50 000 ₽', callback_data: 'order_budget_более 50 000' }],
+                [{ text: 'Не знаю', callback_data: 'order_budget_не знаю' }]
+            ]
+        }
+    };
+}
+
+function contactKeyboard() {
+    return {
+        reply_markup: {
+            keyboard: [[{ text: '📱 Отправить контакт', request_contact: true }]],
+            one_time_keyboard: true,
+            resize_keyboard: true
+        }
+    };
+}
+
+function calcTypeKeyboard() {
+    return {
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: '🌐 Сайт', callback_data: 'calc_type_сайт' }, { text: '🤖 Бот', callback_data: 'calc_type_бот' }],
+                [{ text: '📱 Приложение', callback_data: 'calc_type_приложение' }, { text: '🎨 Дизайн', callback_data: 'calc_type_дизайн' }]
+            ]
+        }
+    };
+}
+
+function calcNumberKeyboard() {
+    return {
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: '1', callback_data: 'calc_num_1' }, { text: '2', callback_data: 'calc_num_2' }, { text: '3', callback_data: 'calc_num_3' }]
+            ]
+        }
+    };
+}
+
+function sendCalcResult(chatId, state, urgent) {
+    const BASE = {
+        'сайт': 5000, 'site': 5000,
+        'бот': 7000, 'bot': 7000,
+        'приложение': 30000, 'app': 30000,
+        'дизайн': 5000, 'design': 5000
+    };
+
+    let price = BASE[state.calcType] || 5000;
+    price *= state.calcComplexity;
+    if (urgent === 2) price *= 1.3;
+    if (urgent === 3) price *= 1.7;
+    price = Math.round(price / 500) * 500;
+
+    const urgencyText = urgent === 1 ? 'Обычная' : (urgent === 2 ? '3-5 дней' : '1-2 дня');
+
+    safeSend(chatId,
+        '🧮 <b>РАСЧЁТ СТОИМОСТИ</b>\n\n' +
+        '━━━━━━━━━━━━━━\n' +
+        '📋 Услуга: <b>' + esc(state.calcType) + '</b>\n' +
+        '⚙️ Сложность: <b>' + state.calcComplexity + '/3</b>\n' +
+        '⚡ Срочность: <b>' + urgencyText + '</b>\n' +
+        '━━━━━━━━━━━━━━\n\n' +
+        '💰 <b>ПРИМЕРНАЯ СТОИМОСТЬ:</b>\n' +
+        '💵 <b>' + price.toLocaleString('ru-RU') + ' ₽</b>\n\n' +
+        '📌 Точную цену скажем после обсуждения ТЗ.\n\n' +
+        '🎯 Хочешь оставить заявку? Нажми <b>«📋 Оставить заявку»</b>.',
+        { parse_mode: 'HTML', ...mainMenu(chatId) }
+    );
+    delete userStates[chatId];
+}
+
 const userStates = {};
 
 bot.setMyCommands([
@@ -328,6 +430,73 @@ bot.on('callback_query', async (query) => {
     const data = query.data;
     const userId = query.from.id;
     const adminName = esc(query.from.first_name || 'Админ');
+
+    // =========================
+    // КНОПКИ ЗАЯВКИ
+    // =========================
+    if (data.startsWith('order_service_') && !isAdmin(chatId)) {
+        const service = data.replace('order_service_', '');
+        const names = { site: 'сайт', bot: 'бот', app: 'приложение', design: 'дизайн' };
+        userStates[chatId] = { step: 'desc', service: names[service] || service };
+        bot.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
+        safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML', ...orderDescKeyboard() });
+        return;
+    }
+
+    if (data === 'order_desc_custom' && !isAdmin(chatId)) {
+        userStates[chatId].step = 'desc_custom';
+        bot.answerCallbackQuery(query.id, { text: 'Напиши описание' }).catch(() => {});
+        safeSend(chatId, '📝 Напиши подробное описание задачи:');
+        return;
+    }
+
+    if (data.startsWith('order_desc_') && !isAdmin(chatId)) {
+        const desc = data.replace('order_desc_', '');
+        if (userStates[chatId]) {
+            userStates[chatId].desc = desc;
+            userStates[chatId].step = 'budget';
+        }
+        bot.answerCallbackQuery(query.id, { text: '✅ Записал' }).catch(() => {});
+        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
+        return;
+    }
+
+    if (data.startsWith('order_budget_') && !isAdmin(chatId)) {
+        const budget = data.replace('order_budget_', '');
+        if (userStates[chatId]) {
+            userStates[chatId].budget = budget;
+            userStates[chatId].step = 'contact';
+        }
+        bot.answerCallbackQuery(query.id, { text: '✅ Бюджет записан' }).catch(() => {});
+        safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML', ...contactKeyboard() });
+        return;
+    }
+
+    // =========================
+    // КНОПКИ КАЛЬКУЛЯТОРА
+    // =========================
+    if (data.startsWith('calc_type_') && !isAdmin(chatId)) {
+        const type = data.replace('calc_type_', '');
+        userStates[chatId] = { step: 'calc_complexity', calcType: type };
+        bot.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
+        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+        return;
+    }
+
+    if (data.startsWith('calc_num_') && !isAdmin(chatId)) {
+        const num = parseInt(data.replace('calc_num_', ''));
+        const state = userStates[chatId];
+        if (!state || ![1, 2, 3].includes(num)) return;
+        bot.answerCallbackQuery(query.id, { text: '✅' }).catch(() => {});
+        if (state.step === 'calc_complexity') {
+            state.calcComplexity = num;
+            state.step = 'calc_urgent';
+            safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
+        } else if (state.step === 'calc_urgent') {
+            sendCalcResult(chatId, state, num);
+        }
+        return;
+    }
 
     // =========================
     // ЗАЯВКИ
@@ -972,7 +1141,7 @@ bot.onText(/^🏛 О студии$/, (msg) => {
 bot.onText(/^🧮 Калькулятор$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'calc_type' };
-    safeSend(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML', ...backMenu(chatId) });
+    safeSend(chatId, t(chatId, 'calcStep1'), { parse_mode: 'HTML', ...calcTypeKeyboard() });
 });
 
 // =========================
@@ -982,7 +1151,7 @@ bot.onText(/^🧮 Калькулятор$/, (msg) => {
 bot.onText(/^📋 Оставить заявку$/, (msg) => {
     const chatId = msg.chat.id;
     userStates[chatId] = { step: 'service' };
-    safeSend(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML' });
+    safeSend(chatId, t(chatId, 'orderStep1'), { parse_mode: 'HTML', ...orderServiceKeyboard() });
 });
 
 bot.onText(/^\/cancel$/, (msg) => {
@@ -1065,6 +1234,11 @@ function getPriceForService(service) {
 bot.on('message', async (msg) => {
     const chatId = msg.chat.id;
     const userId = msg.from.id;
+
+    if (msg.contact && userStates[chatId] && userStates[chatId].step === 'contact') {
+        msg.text = msg.contact.phone_number || msg.contact.first_name || 'не указано';
+    }
+
     const text = msg.text;
 
     if (!text || text.startsWith('/')) return;
@@ -1125,6 +1299,16 @@ bot.on('message', async (msg) => {
     }
 
     // =========================
+    // ЗАЯВКА — СВОЕ ОПИСАНИЕ
+    // =========================
+    if (state.step === 'desc_custom') {
+        state.desc = text;
+        state.step = 'budget';
+        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
+        return;
+    }
+
+    // =========================
     // КАЛЬКУЛЯТОР — ШАГ 1
     // =========================
     if (state.step === 'calc_type') {
@@ -1136,7 +1320,7 @@ bot.on('message', async (msg) => {
         }
         state.calcType = type;
         state.step = 'calc_complexity';
-        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
         return;
     }
 
@@ -1149,7 +1333,7 @@ bot.on('message', async (msg) => {
         }
         state.calcComplexity = complexity;
         state.step = 'calc_urgent';
-        safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'calcStep3'), { parse_mode: 'HTML', ...calcNumberKeyboard() });
         return;
     }
 
@@ -1157,39 +1341,10 @@ bot.on('message', async (msg) => {
     if (state.step === 'calc_urgent') {
         const urgent = parseInt(text);
         if (![1, 2, 3].includes(urgent)) {
-            safeSend(chatId, '❌ Напиши 1, 2 или 3');
+            safeSend(chatId, '❌ Нажми кнопку 1, 2 или 3', calcNumberKeyboard());
             return;
         }
-
-        const BASE = {
-            'сайт': 5000, 'site': 5000,
-            'бот': 7000, 'bot': 7000,
-            'приложение': 30000, 'app': 30000,
-            'дизайн': 5000, 'design': 5000
-        };
-
-        let price = BASE[state.calcType] || 5000;
-        price *= state.calcComplexity;
-        if (urgent === 2) price *= 1.3;
-        if (urgent === 3) price *= 1.7;
-        price = Math.round(price / 500) * 500;
-
-        const urgencyText = urgent === 1 ? 'Обычная' : (urgent === 2 ? '3-5 дней' : '1-2 дня');
-
-        safeSend(chatId,
-            '🧮 <b>РАСЧЁТ СТОИМОСТИ</b>\n\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '📋 Услуга: <b>' + esc(state.calcType) + '</b>\n' +
-            '⚙️ Сложность: <b>' + state.calcComplexity + '/3</b>\n' +
-            '⚡ Срочность: <b>' + urgencyText + '</b>\n' +
-            '━━━━━━━━━━━━━━\n\n' +
-            '💰 <b>ПРИМЕРНАЯ СТОИМОСТЬ:</b>\n' +
-            '💵 <b>' + price.toLocaleString('ru-RU') + ' ₽</b>\n\n' +
-            '📌 Точную цену скажем после обсуждения ТЗ.\n\n' +
-            '🎯 Хочешь оставить заявку? Нажми <b>«📋 Оставить заявку»</b>.',
-            { parse_mode: 'HTML', ...mainMenu(chatId) }
-        );
-        delete userStates[chatId];
+        sendCalcResult(chatId, state, urgent);
         return;
     }
 
@@ -1199,21 +1354,21 @@ bot.on('message', async (msg) => {
     if (state.step === 'service') {
         state.service = text;
         state.step = 'desc';
-        safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML', ...orderDescKeyboard() });
         return;
     }
 
     if (state.step === 'desc') {
         state.desc = text;
         state.step = 'budget';
-        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
         return;
     }
 
     if (state.step === 'budget') {
         state.budget = text;
         state.step = 'contact';
-        safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML' });
+        safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML', ...contactKeyboard() });
         return;
     }
 
