@@ -18,5 +18,11 @@ services:
         sync: false
       - key: SUPER_ADMIN_ID
         sync: false
+      - key: BOT_USERNAME
+        sync: false
+      - key: ADMIN_BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHANNEL_ID
+        sync: false
       - key: PORT
         value: 3000

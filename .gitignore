@@ -9,5 +9,6 @@ tickets.json
 langs.json
 log.json
 admins.json
+discounts.json
 backups/
 .DS_Store

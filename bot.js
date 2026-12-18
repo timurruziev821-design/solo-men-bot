@@ -12,11 +12,22 @@ const db = require('./db');
 
 const PORT = process.env.PORT || 3000;
 
-http.createServer((req, res) => {
-    console.log('HTTP ' + req.method + ' ' + req.url);
+const server = http.createServer((req, res) => {
+    const url = (req.url || '/').split('?')[0];
+    if (url !== '/' && url !== '/health') {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Solo_Men Studios Bot is running!');
-}).listen(PORT, '0.0.0.0', () => {
+});
+
+server.on('error', (e) => {
+    console.error('Health-сервер:', e.message);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
     console.log('Health-сервер на порту ' + PORT);
 });
 
@@ -26,24 +37,67 @@ http.createServer((req, res) => {
 
 const TOKEN = process.env.BOT_TOKEN;
 const CRYPTOBOT_TOKEN = process.env.CRYPTOBOT_TOKEN;
-const SUPER_ADMIN_ID = parseInt(process.env.SUPER_ADMIN_ID || '8447147405', 10);
+const SUPER_ADMIN_ID = parseInt(process.env.SUPER_ADMIN_ID || '8447147405', 10) || 8447147405;
+let BOT_USERNAME = (process.env.BOT_USERNAME || 'SoloMenStudiosBot').replace(/^@/, '');
+// Отдельный бот для админки (необязательно). Если задан — админка и уведомления работают через него.
+const ADMIN_BOT_TOKEN = (process.env.ADMIN_BOT_TOKEN || '').trim();
+// Канал/чат для уведомлений админки: @username или числовой ID (-100...).
+// Если пусто — заявки и обращения идут в ЛС SUPER_ADMIN_ID.
+const ADMIN_CHANNEL_ID = (process.env.ADMIN_CHANNEL_ID || '').trim();
 
 if (!TOKEN) {
     console.error('BOT_TOKEN не задан!');
     process.exit(1);
 }
+if (ADMIN_CHANNEL_ID && /^\d+:[A-Za-z0-9_-]+$/.test(ADMIN_CHANNEL_ID)) {
+    console.error('ADMIN_CHANNEL_ID похож на токен бота. Убери токен из ADMIN_CHANNEL_ID (для второго бота есть ADMIN_BOT_TOKEN).');
+    process.exit(1);
+}
+if (ADMIN_BOT_TOKEN && ADMIN_BOT_TOKEN === TOKEN) {
+    console.error('ADMIN_BOT_TOKEN совпадает с BOT_TOKEN — нужен токен отдельного бота.');
+    process.exit(1);
+}
 
-const bot = new TelegramBot(TOKEN, { polling: true });
+// Polling запускается в конце файла, только после загрузки данных из Supabase.
+const bot = new TelegramBot(TOKEN, { polling: false });
+const adminBot = ADMIN_BOT_TOKEN ? new TelegramBot(ADMIN_BOT_TOKEN, { polling: false }) : null;
 
-// Обёртка с перехватом ошибок отправки
-const _send = bot.sendMessage.bind(bot);
-async function safeSend(chatId, text, options) {
+// Отправка через конкретный инстанс бота с перехватом ошибок.
+async function safeSendVia(instance, chatId, text, options) {
     try {
-        return await _send(chatId, text, options);
+        return await instance.sendMessage(chatId, text, options);
     } catch (e) {
         console.log('sendMessage error:', e.message);
         return null;
     }
+}
+
+// Клиентский бот.
+async function safeSend(chatId, text, options) {
+    return safeSendVia(bot, chatId, text, options);
+}
+
+// Отправка клиентам из любого места (даже если локально переменная bot перекрыта).
+async function clientSend(chatId, text, options) {
+    return safeSendVia(bot, chatId, text, options);
+}
+
+// Админ-бот (или клиентский, если отдельный не настроен).
+async function adminSend(chatId, text, options) {
+    return safeSendVia(adminBot || bot, chatId, text, options);
+}
+
+// Уведомления для админов: канал (если задан) -> ЛС супер-админа через админ-бота -> запасной вариант через клиентского бота.
+async function notifyAdmin(text, options) {
+    if (ADMIN_CHANNEL_ID) {
+        const sent = await adminSend(ADMIN_CHANNEL_ID, text, options);
+        if (sent) return sent;
+        console.log('Не удалось отправить в ADMIN_CHANNEL_ID');
+    }
+    const sentAdmin = await adminSend(SUPER_ADMIN_ID, text, options);
+    if (sentAdmin || !adminBot) return sentAdmin;
+    console.log('Админ-бот не смог написать супер-админу — отправляю через клиентского бота');
+    return safeSend(SUPER_ADMIN_ID, text, options);
 }
 
 // Экранирование пользовательского текста для parse_mode HTML
@@ -54,6 +108,16 @@ function esc(value) {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+}
+
+// Короткий уникальный ID для заявок и тикетов (без символа "_", т.к. callback_data делится по нему).
+function genId() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+}
+
+function clampText(value, max) {
+    const s = String(value === undefined || value === null ? '' : value);
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
 console.log('Solo_Men Studios Bot запущен!');
@@ -70,6 +134,7 @@ const TICKETS_FILE = 'tickets.json';
 const LANG_FILE = 'langs.json';
 const LOG_FILE = 'log.json';
 const ADMINS_FILE = 'admins.json';
+const DISCOUNTS_FILE = 'discounts.json';
 
 function loadJson(file) {
     return db.loadJson(file);
@@ -78,12 +143,6 @@ function loadJson(file) {
 function saveJson(file, data) {
     db.saveJson(file, data);
 }
-
-db.init().then(() => {
-    console.log('Хранилище готово');
-}).catch((e) => {
-    console.error('Ошибка загрузки хранилища:', e.message);
-});
 
 function loadUsers() { return loadJson(USERS_FILE) || []; }
 function saveUsers(u) { saveJson(USERS_FILE, u); }
@@ -106,6 +165,36 @@ function loadTickets() { return loadJson(TICKETS_FILE) || []; }
 function saveTickets(t) { saveJson(TICKETS_FILE, t); }
 function loadLangs() { return loadJson(LANG_FILE) || {}; }
 function saveLangs(l) { saveJson(LANG_FILE, l); }
+
+// Ожидающие скидки: { [userId]: { percent, source, code, created } }.
+// Начисляются за промокод или реферал, сгорают после следующей заявки.
+function loadDiscounts() { return loadJson(DISCOUNTS_FILE) || {}; }
+function saveDiscounts(d) { saveJson(DISCOUNTS_FILE, d); }
+
+function setDiscount(userId, percent, source, code) {
+    const value = Math.max(0, Math.min(100, Number(percent) || 0));
+    if (!value) return;
+    const discounts = loadDiscounts();
+    const current = discounts[userId];
+    if (current && Number(current.percent) >= value) return;
+    discounts[userId] = {
+        percent: value,
+        source: source || 'promo',
+        code: code || '',
+        created: new Date().toISOString()
+    };
+    saveDiscounts(discounts);
+}
+
+function takeDiscount(userId) {
+    const discounts = loadDiscounts();
+    const item = discounts[userId] || null;
+    if (item) {
+        delete discounts[userId];
+        saveDiscounts(discounts);
+    }
+    return item;
+}
 
 function addLog(action, admin) {
     let logs = loadJson(LOG_FILE) || [];
@@ -213,7 +302,7 @@ function setLang(userId, lang) {
 
 function t(userId, key, vars) {
     const lang = getLang(userId);
-    let text = TEXTS[lang][key] || TEXTS.ru[key] || key;
+    let text = (TEXTS[lang] || TEXTS.ru)[key] || TEXTS.ru[key] || key;
     if (vars) {
         for (const k in vars) text = text.replace('{' + k + '}', vars[k]);
     }
@@ -235,15 +324,26 @@ function mainMenu(userId) {
         [{ text: '👤 Профиль' }, { text: '🔗 Моя реф-ссылка' }],
         [{ text: '💬 Написать в поддержку' }, { text: '🌐 Язык / Language' }]
     ];
-    if (isAdmin(userId)) {
+    if (isAdmin(userId) && !adminBot) {
         rows.push([{ text: '👑 Админка' }]);
     }
     return { reply_markup: { keyboard: rows, resize_keyboard: true } };
 }
 
 function backMenu(userId) {
-    return { reply_markup: { keyboard: [[{ text: '🏠 Главное меню.' }]], resize_keyboard: true } };
+    return { reply_markup: { keyboard: [[{ text: '🏠 Главное меню' }]], resize_keyboard: true } };
 }
+
+// Тексты кнопок нижней клавиатуры: их обрабатывают onText-хендлеры,
+// а не общий обработчик сообщений.
+const MENU_TEXTS = new Set([
+    '🌐 Сайты', '🤖 Боты', '📱 Приложения', '🎨 Дизайн',
+    '🧮 Калькулятор', '💰 Прайс-лист', '💼 Портфолио', '📋 Оставить заявку',
+    '📞 Связаться', '❓ FAQ', '🏛 О студии', '🎁 Ввести промокод',
+    '👤 Профиль', '🔗 Моя реф-ссылка', '💬 Написать в поддержку',
+    '🌐 Язык / Language', '👑 Админка', '🏠 Главное меню', '🏠 Главное меню.',
+    '⬅️ Назад', '📱 Отправить контакт'
+]);
 
 // =========================
 // КНОПОЧНЫЕ МЕНЮ ДЛЯ ЗАЯВКИ И КАЛЬКУЛЯТОРА
@@ -396,8 +496,9 @@ function shortServiceOnly(text) {
 function fillOrderFromText(state, text) {
     const clean = String(text).trim();
     const service = detectService(clean);
-    const budget = detectBudget(clean);
     const contact = detectContact(clean);
+    const withoutContact = contact ? clean.replace(contact, ' ') : clean;
+    const budget = detectBudget(withoutContact);
 
     if (service && !state.service) state.service = service;
     if (budget && !state.budget) state.budget = budget;
@@ -407,7 +508,7 @@ function fillOrderFromText(state, text) {
         let desc = clean;
         if (contact) desc = desc.replace(contact, '');
         desc = desc.replace(/\s+/g, ' ').trim();
-        if (desc.length > 3) state.desc = desc;
+        if (desc.length > 3) state.desc = clampText(desc, 1000);
     }
     return state;
 }
@@ -429,16 +530,19 @@ async function finishOrder(chatId, userId, state, contactValue, fromName, fromUs
     }
     lastOrderAt.set(userId, nowMs);
 
-    const appId = nowMs.toString().slice(-6);
-    const name = esc(fromName || 'Не указано');
-    const username = esc(fromUsername ? '@' + fromUsername : 'без username');
-    const contact = esc(contactValue || 'не указано');
+    const appId = genId();
+    const name = fromName || 'Не указано';
+    const username = fromUsername ? '@' + fromUsername : 'без username';
+    const contact = contactValue || 'не указано';
+    const discount = takeDiscount(userId);
+    const discountPercent = discount ? Math.max(0, Math.min(100, Number(discount.percent) || 0)) : 0;
 
+    // В хранилище сохраняем сырые значения, экранируем только при выводе.
     const apps = loadApps();
     apps.push({
         id: appId, userId,
         name: name, username: username,
-        service: esc(state.service), desc: esc(state.desc), budget: esc(state.budget),
+        service: state.service, desc: state.desc, budget: state.budget,
         contact: contact, status: 'new', created: new Date().toISOString(),
         history: []
     });
@@ -447,14 +551,17 @@ async function finishOrder(chatId, userId, state, contactValue, fromName, fromUs
     const adminText =
         '🔥 <b>НОВАЯ ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
         '━━━━━━━━━━━━━━\n' +
-        '👤 ' + name + '\n' +
-        '📱 ' + username + '\n' +
+        '👤 ' + esc(name) + '\n' +
+        '📱 ' + esc(username) + '\n' +
         '🆔 <code>' + esc(userId) + '</code>\n' +
         '━━━━━━━━━━━━━━\n' +
         '🛠 <b>' + esc(state.service) + '</b>\n' +
         '📝 ' + esc(state.desc) + '\n' +
         '💰 ' + esc(state.budget) + '\n' +
-        '📞 ' + contact + '\n' +
+        '📞 ' + esc(contact) + '\n' +
+        (discountPercent > 0
+            ? '🎁 Скидка: <b>' + discountPercent + '%</b>' + (discount.code ? ' (' + esc(discount.code) + ')' : '') + '\n'
+            : '') +
         '━━━━━━━━━━━━━━\n' +
         '📊 <b>НОВАЯ</b>';
 
@@ -469,15 +576,19 @@ async function finishOrder(chatId, userId, state, contactValue, fromName, fromUs
         ]
     };
 
-    await safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
+    await notifyAdmin(adminText, { parse_mode: 'HTML', reply_markup: keyboard });
 
-    const amount = getPriceForService(state.service);
+    const baseAmount = getPriceForService(state.service);
+    const amount = discountPercent > 0
+        ? Math.round(baseAmount * (100 - discountPercent)) / 100
+        : baseAmount;
     if (amount > 0 && CRYPTOBOT_TOKEN) {
-        const invoice = await createInvoice(amount, 'Заявка #' + appId + ' — ' + state.service);
+        const invoice = await createInvoice(amount, 'Заявка #' + appId + ' — ' + state.service, 'order_' + appId);
         if (invoice && invoice.bot_invoice_url) {
             await safeSend(chatId,
                 '🎉 <b>ЗАЯВКА #' + esc(appId) + ' ОТПРАВЛЕНА!</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
+                (discountPercent > 0 ? '🎁 <b>Скидка:</b> ' + discountPercent + '%\n' : '') +
                 '💳 <b>Оплата:</b> ' + amount + ' USDT\n' +
                 '━━━━━━━━━━━━━━\n\n' +
                 '👇 Нажми кнопку чтобы оплатить:',
@@ -488,15 +599,21 @@ async function finishOrder(chatId, userId, state, contactValue, fromName, fromUs
             );
             await safeSend(chatId, t(chatId, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(chatId) });
         } else {
-            await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+            await safeSend(chatId, t(chatId, 'orderDone', { id: appId }) +
+                (discountPercent > 0 ? '\n\n🎁 Скидка <b>' + discountPercent + '%</b> учтена в заявке.' : ''),
+                { parse_mode: 'HTML', ...mainMenu(chatId) });
         }
     } else {
-        await safeSend(chatId, t(chatId, 'orderDone', { id: appId }), { parse_mode: 'HTML', ...mainMenu(chatId) });
+        await safeSend(chatId, t(chatId, 'orderDone', { id: appId }) +
+            (discountPercent > 0 ? '\n\n🎁 Скидка <b>' + discountPercent + '%</b> учтена в заявке.' : ''),
+            { parse_mode: 'HTML', ...mainMenu(chatId) });
     }
     delete userStates[chatId];
 }
 
 const userStates = {};
+// Состояния админских шагов (ответ клиенту, рассылка, промокоды, добавление админа).
+const adminStates = {};
 const lastOrderAt = new Map();
 
 bot.setMyCommands([
@@ -504,7 +621,7 @@ bot.setMyCommands([
     { command: 'profile', description: '👤 Мой профиль' },
     { command: 'myref', description: '🔗 Моя реф-ссылка' },
     { command: 'cancel', description: '❌ Отменить' }
-]);
+]).catch((e) => console.log('setMyCommands:', e.message));
 
 // =========================
 // АДМИН-ПАНЕЛЬ
@@ -557,32 +674,75 @@ function adminsMenu() {
 // /admin и кнопка Админка
 // =========================
 
-bot.onText(/^\/admin$/, (msg) => {
-    if (!isAdmin(msg.chat.id)) return;
-    safeSend(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
-});
+function sendAdminPanel(sourceBot, msg) {
+    if (!isAdmin(msg.from.id)) {
+        if (adminBot && sourceBot === adminBot) {
+            safeSendVia(sourceBot, msg.chat.id, '⛔ Этот бот только для администраторов.', { parse_mode: 'HTML' });
+        }
+        return;
+    }
+    delete adminStates[msg.from.id];
+    safeSendVia(sourceBot, msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
+}
 
-bot.onText(/^👑 Админка$/, (msg) => {
-    if (!isAdmin(msg.chat.id)) return;
-    safeSend(msg.chat.id, '👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', { parse_mode: 'HTML', ...adminMenu() });
-});
+if (adminBot) {
+    // Второй бот: только админка, клиентский бот остаётся чистым.
+    adminBot.onText(/^\/start$/, (msg) => sendAdminPanel(adminBot, msg));
+    adminBot.onText(/^\/admin$/, (msg) => sendAdminPanel(adminBot, msg));
+    adminBot.onText(/^👑 Админка$/, (msg) => sendAdminPanel(adminBot, msg));
+    adminBot.onText(/^\/cancel$/, (msg) => {
+        if (!isAdmin(msg.from.id)) return;
+        const had = !!adminStates[msg.from.id];
+        delete adminStates[msg.from.id];
+        safeSendVia(adminBot, msg.chat.id,
+            had ? '❌ <b>Отменено.</b>' : 'Нет активного действия.',
+            { parse_mode: 'HTML', ...adminMenu() });
+    });
+    adminBot.setMyCommands([
+        { command: 'start', description: '👑 Админ-панель' },
+        { command: 'admin', description: '👑 Админ-панель' },
+        { command: 'cancel', description: '❌ Отменить' }
+    ]).catch((e) => console.log('admin setMyCommands:', e.message));
+} else {
+    bot.onText(/^\/admin$/, (msg) => sendAdminPanel(bot, msg));
+    bot.onText(/^👑 Админка$/, (msg) => sendAdminPanel(bot, msg));
+}
+
+function isAdminCallbackData(data) {
+    return data.startsWith('admin_') || data.startsWith('status_') ||
+        data.startsWith('reply_') || data.startsWith('promo_') ||
+        data.startsWith('ticket_close_');
+}
 
 // =========================
 // ОБРАБОТКА АДМИН-КНОПОК
 // =========================
 
-bot.on('callback_query', async (query) => {
+async function handleCallback(sourceBot, query) {
+    if (!query.message || !query.from || !query.data) return;
     const chatId = query.message.chat.id;
     const data = query.data;
     const userId = query.from.id;
     const adminName = esc(query.from.first_name || 'Админ');
+
+    // Ответы и правки идут через тот бот, который получил callback
+    // (клиентский для клиентских кнопок, админский для админских).
+    const tg = sourceBot;
+    const safeSend = (to, text, options) => safeSendVia(sourceBot, to, text, options);
+
+    // В режиме двух ботов каждый обрабатывает только свои кнопки.
+    if (adminBot) {
+        const adminCb = isAdminCallbackData(data);
+        if (sourceBot === bot && adminCb) return;
+        if (sourceBot === adminBot && !adminCb) return;
+    }
 
     // =========================
     // ОТМЕНА
     // =========================
     if (data === 'order_cancel' || data === 'calc_cancel') {
         delete userStates[chatId];
-        bot.answerCallbackQuery(query.id, { text: 'Отменено' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Отменено' }).catch(() => {});
         safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(userId) });
         return;
     }
@@ -590,44 +750,44 @@ bot.on('callback_query', async (query) => {
     // =========================
     // КНОПКИ ЗАЯВКИ
     // =========================
-    if (data.startsWith('order_service_') && !isAdmin(chatId)) {
+    if (data.startsWith('order_service_') && !isAdmin(userId)) {
         if (!userStates[chatId]) return;
         const service = data.replace('order_service_', '');
         const names = { site: 'сайт', bot: 'бот', app: 'приложение', design: 'дизайн' };
         userStates[chatId] = { step: 'desc', service: names[service] || service };
-        bot.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
         safeSend(chatId, t(chatId, 'orderStep2'), { parse_mode: 'HTML', ...orderDescKeyboard() });
         return;
     }
 
-    if (data === 'order_desc_custom' && !isAdmin(chatId)) {
+    if (data === 'order_desc_custom' && !isAdmin(userId)) {
         if (!userStates[chatId]) return;
         userStates[chatId].step = 'desc_custom';
-        bot.answerCallbackQuery(query.id, { text: 'Напиши описание' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Напиши описание' }).catch(() => {});
         safeSend(chatId, '📝 Напиши подробное описание задачи:');
         return;
     }
 
-    if (data.startsWith('order_desc_') && !isAdmin(chatId)) {
+    if (data.startsWith('order_desc_') && !isAdmin(userId)) {
         if (!userStates[chatId]) return;
         const desc = data.replace('order_desc_', '');
         if (userStates[chatId]) {
             userStates[chatId].desc = desc;
             userStates[chatId].step = 'budget';
         }
-        bot.answerCallbackQuery(query.id, { text: '✅ Записал' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '✅ Записал' }).catch(() => {});
         safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
         return;
     }
 
-    if (data.startsWith('order_budget_') && !isAdmin(chatId)) {
+    if (data.startsWith('order_budget_') && !isAdmin(userId)) {
         if (!userStates[chatId]) return;
         const budget = data.replace('order_budget_', '');
         if (userStates[chatId]) {
             userStates[chatId].budget = budget;
             userStates[chatId].step = 'contact';
         }
-        bot.answerCallbackQuery(query.id, { text: '✅ Бюджет записан' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '✅ Бюджет записан' }).catch(() => {});
         safeSend(chatId, t(chatId, 'orderStep4'), { parse_mode: 'HTML', ...contactKeyboard() });
         return;
     }
@@ -635,19 +795,19 @@ bot.on('callback_query', async (query) => {
     // =========================
     // КНОПКИ КАЛЬКУЛЯТОРА
     // =========================
-    if (data.startsWith('calc_type_') && !isAdmin(chatId)) {
+    if (data.startsWith('calc_type_') && !isAdmin(userId)) {
         const type = data.replace('calc_type_', '');
         userStates[chatId] = { step: 'calc_complexity', calcType: type };
-        bot.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '✅ Выбрано' }).catch(() => {});
         safeSend(chatId, t(chatId, 'calcStep2'), { parse_mode: 'HTML' });
         return;
     }
 
-    if (data.startsWith('calc_num_') && !isAdmin(chatId)) {
+    if (data.startsWith('calc_num_') && !isAdmin(userId)) {
         const num = parseInt(data.replace('calc_num_', ''));
         const state = userStates[chatId];
         if (!state || ![1, 2, 3].includes(num)) return;
-        bot.answerCallbackQuery(query.id, { text: '✅' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '✅' }).catch(() => {});
         if (state.step === 'calc_complexity') {
             state.calcComplexity = num;
             state.step = 'calc_urgent';
@@ -661,14 +821,14 @@ bot.on('callback_query', async (query) => {
     // =========================
     // ЗАЯВКИ
     // =========================
-    if (data === 'admin_apps' && isAdmin(chatId)) {
+    if (data === 'admin_apps' && isAdmin(userId)) {
         const apps = loadApps();
         if (apps.length === 0) {
-            bot.answerCallbackQuery(query.id, { text: 'Заявок нет' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: 'Заявок нет' }).catch(() => {});
             safeSend(chatId, '📭 <b>Пока нет заявок.</b>', { parse_mode: 'HTML', ...adminMenu() });
             return;
         }
-        bot.answerCallbackQuery(query.id, { text: 'Заявки' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Заявки' }).catch(() => {});
         safeSend(chatId, '📋 <b>ЗАЯВОК: ' + apps.length + '</b>', { parse_mode: 'HTML' });
 
         const last = apps.slice(-5).reverse();
@@ -712,13 +872,13 @@ bot.on('callback_query', async (query) => {
     // =========================
     // СТАТУСЫ ЗАЯВОК
     // =========================
-    if (data.startsWith('status_') && isAdmin(chatId)) {
+    if (data.startsWith('status_') && isAdmin(userId)) {
         const parts = data.split('_');
         const action = parts[0] + '_' + parts[1];
         const appId = parts[2];
         const apps = loadApps();
         const app = apps.find(a => a.id === appId);
-        if (!app) { bot.answerCallbackQuery(query.id, { text: '❌' }).catch(() => {}); return; }
+        if (!app) { tg.answerCallbackQuery(query.id, { text: '❌' }).catch(() => {}); return; }
 
         if (!app.history) app.history = [];
         const now = new Date().toLocaleString('ru-RU');
@@ -728,7 +888,7 @@ bot.on('callback_query', async (query) => {
             app.history.push({ action: 'Взял в работу', admin: adminName, time: new Date().toISOString() });
             saveApps(apps);
 
-            bot.editMessageText(
+            tg.editMessageText(
                 '🔨 <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
                 '👤 ' + esc(app.name) + '\n' +
@@ -743,8 +903,8 @@ bot.on('callback_query', async (query) => {
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '🔨 В работе' }).catch(() => {});
-            safeSend(app.userId, '🔨 <b>Твоя заявка #' + esc(appId) + ' принята в работу!</b>', { parse_mode: 'HTML' });
+            tg.answerCallbackQuery(query.id, { text: '🔨 В работе' }).catch(() => {});
+            clientSend(app.userId, '🔨 <b>Твоя заявка #' + esc(appId) + ' принята в работу!</b>', { parse_mode: 'HTML' });
             addLog('Заявка #' + appId + ' → В работу', adminName);
 
         } else if (action === 'status_done') {
@@ -752,7 +912,7 @@ bot.on('callback_query', async (query) => {
             app.history.push({ action: 'Выполнил', admin: adminName, time: new Date().toISOString() });
             saveApps(apps);
 
-            bot.editMessageText(
+            tg.editMessageText(
                 '✅ <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
                 '━━━━━━━━━━━━━━\n' +
                 '👤 ' + esc(app.name) + '\n' +
@@ -767,8 +927,8 @@ bot.on('callback_query', async (query) => {
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '✅ Выполнено' }).catch(() => {});
-            safeSend(app.userId, '✅ <b>Твоя заявка #' + esc(appId) + ' выполнена!</b>\n\n💚 Спасибо за заказ!', { parse_mode: 'HTML' });
+            tg.answerCallbackQuery(query.id, { text: '✅ Выполнено' }).catch(() => {});
+            clientSend(app.userId, '✅ <b>Твоя заявка #' + esc(appId) + ' выполнена!</b>\n\n💚 Спасибо за заказ!', { parse_mode: 'HTML' });
             addLog('Заявка #' + appId + ' → Выполнено', adminName);
 
         } else if (action === 'status_reject') {
@@ -776,7 +936,7 @@ bot.on('callback_query', async (query) => {
             app.history.push({ action: 'Отклонил', admin: adminName, time: new Date().toISOString() });
             saveApps(apps);
 
-            bot.editMessageText(
+            tg.editMessageText(
                 '❌ <b>ЗАЯВКА #' + esc(appId) + '</b>\n\n' +
                 '👤 ' + esc(app.name) + '\n' +
                 '📱 ' + esc(app.username) + '\n' +
@@ -787,7 +947,7 @@ bot.on('callback_query', async (query) => {
                 { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
             ).catch(() => {});
 
-            bot.answerCallbackQuery(query.id, { text: '❌ Отклонено' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: '❌ Отклонено' }).catch(() => {});
             addLog('Заявка #' + appId + ' → Отклонено', adminName);
         }
         return;
@@ -796,34 +956,40 @@ bot.on('callback_query', async (query) => {
     // =========================
     // ОТВЕТИТЬ КЛИЕНТУ
     // =========================
-    if (data.startsWith('reply_') && isAdmin(chatId)) {
+    if (data.startsWith('reply_') && isAdmin(userId)) {
         const clientId = data.replace('reply_', '');
-        userStates[chatId] = { step: 'admin_reply', clientId: clientId };
-        bot.answerCallbackQuery(query.id, { text: 'Напиши ответ' }).catch(() => {});
-        safeSend(chatId, '💬 <b>Напиши ответ клиенту</b> (ID: <code>' + esc(clientId) + '</code>):\n\n/cancel — отмена', { parse_mode: 'HTML' });
+        // Состояние храним по ID админа: так «Написать клиенту» работает и из канала/группы.
+        adminStates[userId] = { step: 'admin_reply', clientId: clientId };
+        tg.answerCallbackQuery(query.id, { text: 'Напиши ответ' }).catch(() => {});
+        const promptSent = await safeSend(userId,
+            '💬 <b>Напиши ответ клиенту</b> (ID: <code>' + esc(clientId) + '</code>):\n\n/cancel — отмена',
+            { parse_mode: 'HTML' });
+        if (!promptSent && chatId !== userId) {
+            safeSend(chatId, '❌ Не смог написать тебе в ЛС — открой бота и нажми кнопку ещё раз.');
+        }
         return;
     }
 
     // =========================
     // ПРОМОКОДЫ
     // =========================
-    if (data === 'admin_promos' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Промокоды' }).catch(() => {});
+    if (data === 'admin_promos' && isAdmin(userId)) {
+        tg.answerCallbackQuery(query.id, { text: 'Промокоды' }).catch(() => {});
         safeSend(chatId, '🎁 <b>УПРАВЛЕНИЕ ПРОМОКОДАМИ</b>', { parse_mode: 'HTML', ...promosMenu() });
         return;
     }
 
-    if (data === 'promo_create' && isAdmin(chatId)) {
-        userStates[chatId] = { step: 'promo_code' };
-        bot.answerCallbackQuery(query.id, { text: 'Создание' }).catch(() => {});
+    if (data === 'promo_create' && isAdmin(userId)) {
+        adminStates[userId] = { step: 'promo_code' };
+        tg.answerCallbackQuery(query.id, { text: 'Создание' }).catch(() => {});
         safeSend(chatId, '➕ <b>СОЗДАНИЕ ПРОМОКОДА</b>\n\n<b>Шаг 1 из 2</b>\n\nНапиши КОД (например: BOBR10)\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
 
-    if (data === 'promo_list' && isAdmin(chatId)) {
+    if (data === 'promo_list' && isAdmin(userId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
         if (keys.length === 0) {
             safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
@@ -836,10 +1002,10 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data === 'promo_del_list' && isAdmin(chatId)) {
+    if (data === 'promo_del_list' && isAdmin(userId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
         if (keys.length === 0) {
             safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
@@ -850,23 +1016,23 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data.startsWith('promo_del_') && isAdmin(chatId)) {
+    if (data.startsWith('promo_del_') && isAdmin(userId)) {
         const code = data.replace('promo_del_', '');
         const promos = loadPromos();
         if (promos[code]) {
             delete promos[code];
             savePromos(promos);
             addLog('Промокод удалён: ' + code, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
             safeSend(chatId, '✅ Промокод <b>' + esc(code) + '</b> удалён.\n👤 ' + adminName, { parse_mode: 'HTML', ...promosMenu() });
         }
         return;
     }
 
-    if (data === 'promo_edit_list' && isAdmin(chatId)) {
+    if (data === 'promo_edit_list' && isAdmin(userId)) {
         const promos = loadPromos();
         const keys = Object.keys(promos);
-        bot.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
         if (keys.length === 0) {
             safeSend(chatId, '📭 Нет промокодов.', promosMenu());
             return;
@@ -877,10 +1043,10 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data.startsWith('promo_edit_') && isAdmin(chatId)) {
+    if (data.startsWith('promo_edit_') && isAdmin(userId)) {
         const code = data.replace('promo_edit_', '');
-        userStates[chatId] = { step: 'promo_edit_discount', promoCode: code };
-        bot.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
+        adminStates[userId] = { step: 'promo_edit_discount', promoCode: code };
+        tg.answerCallbackQuery(query.id, { text: 'Редактирование' }).catch(() => {});
         safeSend(chatId, '✏️ <b>РЕДАКТИРОВАНИЕ ' + esc(code) + '</b>\n\nНапиши новую скидку в % (1–100):\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
@@ -888,15 +1054,15 @@ bot.on('callback_query', async (query) => {
     // =========================
     // АДМИНЫ
     // =========================
-    if (data === 'admin_admins' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Админы' }).catch(() => {});
+    if (data === 'admin_admins' && isAdmin(userId)) {
+        tg.answerCallbackQuery(query.id, { text: 'Админы' }).catch(() => {});
         safeSend(chatId, '👥 <b>УПРАВЛЕНИЕ АДМИНАМИ</b>\n\n<i>Только супер-админ может добавлять/удалять:</i>', { parse_mode: 'HTML', ...adminsMenu() });
         return;
     }
 
-    if (data === 'admin_list' && isAdmin(chatId)) {
+    if (data === 'admin_list' && isAdmin(userId)) {
         const admins = loadAdmins();
-        bot.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Список' }).catch(() => {});
         let text = '👥 <b>СПИСОК АДМИНОВ</b> (' + admins.length + '):\n\n━━━━━━━━━━━━━━\n';
         admins.forEach((id, i) => {
             const mark = id === SUPER_ADMIN_ID ? ' 👑 (супер)' : '';
@@ -906,13 +1072,13 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data === 'admin_add' && isAdmin(chatId)) {
-        if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
+    if (data === 'admin_add' && isAdmin(userId)) {
+        if (!isSuperAdmin(userId)) {
+            tg.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
-        userStates[chatId] = { step: 'admin_add_id' };
-        bot.answerCallbackQuery(query.id, { text: 'Добавление' }).catch(() => {});
+        adminStates[userId] = { step: 'admin_add_id' };
+        tg.answerCallbackQuery(query.id, { text: 'Добавление' }).catch(() => {});
         safeSend(chatId,
             '➕ <b>ДОБАВЛЕНИЕ АДМИНА</b>\n\n' +
             'Отправь ID пользователя (только цифры).\n\n' +
@@ -924,13 +1090,13 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data === 'admin_del_list' && isAdmin(chatId)) {
-        if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
+    if (data === 'admin_del_list' && isAdmin(userId)) {
+        if (!isSuperAdmin(userId)) {
+            tg.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
         const admins = loadAdmins().filter(id => id !== SUPER_ADMIN_ID);
-        bot.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Удаление' }).catch(() => {});
         if (admins.length === 0) {
             safeSend(chatId, '📭 Нет других админов (кроме тебя).', adminsMenu());
             return;
@@ -941,9 +1107,9 @@ bot.on('callback_query', async (query) => {
         return;
     }
 
-    if (data.startsWith('admin_del_') && isAdmin(chatId)) {
-        if (!isSuperAdmin(chatId)) {
-            bot.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
+    if (data.startsWith('admin_del_') && isAdmin(userId)) {
+        if (!isSuperAdmin(userId)) {
+            tg.answerCallbackQuery(query.id, { text: '❌ Только супер-админ' }).catch(() => {});
             return;
         }
         const delId = parseInt(data.replace('admin_del_', ''));
@@ -952,10 +1118,10 @@ bot.on('callback_query', async (query) => {
             admins = admins.filter(id => id !== delId);
             saveAdmins(admins);
             addLog('Админ удалён: ' + delId, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: 'Удалён' }).catch(() => {});
             safeSend(chatId, '✅ Админ <code>' + esc(delId) + '</code> удалён.', { parse_mode: 'HTML', ...adminsMenu() });
         } else {
-            bot.answerCallbackQuery(query.id, { text: '❌ Нельзя удалить' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: '❌ Нельзя удалить' }).catch(() => {});
         }
         return;
     }
@@ -963,9 +1129,9 @@ bot.on('callback_query', async (query) => {
     // =========================
     // РАССЫЛКА
     // =========================
-    if (data === 'admin_broadcast' && isAdmin(chatId)) {
-        userStates[chatId] = { step: 'broadcast_text' };
-        bot.answerCallbackQuery(query.id, { text: 'Рассылка' }).catch(() => {});
+    if (data === 'admin_broadcast' && isAdmin(userId)) {
+        adminStates[userId] = { step: 'broadcast_text' };
+        tg.answerCallbackQuery(query.id, { text: 'Рассылка' }).catch(() => {});
         safeSend(chatId, '📢 <b>РАССЫЛКА</b>\n\nНапиши текст:\n\n/cancel — отмена', { parse_mode: 'HTML' });
         return;
     }
@@ -973,7 +1139,7 @@ bot.on('callback_query', async (query) => {
     // =========================
     // СТАТИСТИКА
     // =========================
-    if (data === 'admin_stats' && isAdmin(chatId)) {
+    if (data === 'admin_stats' && isAdmin(userId)) {
         const users = loadUsers();
         const apps = loadApps();
         const promos = loadPromos();
@@ -993,7 +1159,7 @@ bot.on('callback_query', async (query) => {
             });
         }
 
-        bot.answerCallbackQuery(query.id, { text: 'Статистика' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Статистика' }).catch(() => {});
         safeSend(chatId,
             '📊 <b>СТАТИСТИКА SOLO_MEN</b>\n\n' +
             '━━━━━━━━━━━━━━\n' +
@@ -1013,9 +1179,9 @@ bot.on('callback_query', async (query) => {
     // =========================
     // ЛОГИ
     // =========================
-    if (data === 'admin_logs' && isAdmin(chatId)) {
+    if (data === 'admin_logs' && isAdmin(userId)) {
         const logs = loadJson(LOG_FILE) || [];
-        bot.answerCallbackQuery(query.id, { text: 'Логи' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: 'Логи' }).catch(() => {});
         if (logs.length === 0) {
             safeSend(chatId, '📭 Логов нет.', adminMenu());
             return;
@@ -1033,15 +1199,15 @@ bot.on('callback_query', async (query) => {
     // =========================
     // ЗАКРЫТЬ / НАЗАД
     // =========================
-    if (data === 'admin_close' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Закрыто' }).catch(() => {});
-        bot.deleteMessage(chatId, query.message.message_id).catch(() => {});
+    if (data === 'admin_close' && isAdmin(userId)) {
+        tg.answerCallbackQuery(query.id, { text: 'Закрыто' }).catch(() => {});
+        tg.deleteMessage(chatId, query.message.message_id).catch(() => {});
         return;
     }
 
-    if (data === 'admin_back' && isAdmin(chatId)) {
-        bot.answerCallbackQuery(query.id, { text: 'Назад' }).catch(() => {});
-        bot.editMessageText('👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', {
+    if (data === 'admin_back' && isAdmin(userId)) {
+        tg.answerCallbackQuery(query.id, { text: 'Назад' }).catch(() => {});
+        tg.editMessageText('👑 <b>АДМИН-ПАНЕЛЬ</b>\n\n<i>Выбирай действие:</i>', {
             chat_id: chatId,
             message_id: query.message.message_id,
             parse_mode: 'HTML',
@@ -1055,13 +1221,13 @@ bot.on('callback_query', async (query) => {
     // =========================
     if (data === 'lang_ru') {
         setLang(userId, 'ru');
-        bot.answerCallbackQuery(query.id, { text: '🇷🇺 Русский' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '🇷🇺 Русский' }).catch(() => {});
         safeSend(chatId, '✅ <b>Язык:</b> Русский', { parse_mode: 'HTML', ...mainMenu(userId) });
         return;
     }
     if (data === 'lang_en') {
         setLang(userId, 'en');
-        bot.answerCallbackQuery(query.id, { text: '🇬🇧 English' }).catch(() => {});
+        tg.answerCallbackQuery(query.id, { text: '🇬🇧 English' }).catch(() => {});
         safeSend(chatId, '✅ <b>Language:</b> English', { parse_mode: 'HTML', ...mainMenu(userId) });
         return;
     }
@@ -1069,7 +1235,7 @@ bot.on('callback_query', async (query) => {
     // =========================
     // ЗАКРЫТИЕ ТИКЕТА
     // =========================
-    if (data.startsWith('ticket_close_') && isAdmin(chatId)) {
+    if (data.startsWith('ticket_close_') && isAdmin(userId)) {
         const ticketId = data.replace('ticket_close_', '');
         const tickets = loadTickets();
         const ticket = tickets.find(t => t.id === ticketId);
@@ -1077,12 +1243,17 @@ bot.on('callback_query', async (query) => {
             ticket.status = 'closed';
             saveTickets(tickets);
             addLog('Тикет закрыт: #' + ticketId, adminName);
-            bot.answerCallbackQuery(query.id, { text: 'Закрыт' }).catch(() => {});
+            tg.answerCallbackQuery(query.id, { text: 'Закрыт' }).catch(() => {});
             safeSend(chatId, '✅ Тикет <b>#' + esc(ticketId) + '</b> закрыт.\n👤 ' + adminName, { parse_mode: 'HTML' });
         }
         return;
     }
-});
+}
+
+bot.on('callback_query', (query) => handleCallback(bot, query));
+if (adminBot) {
+    adminBot.on('callback_query', (query) => handleCallback(adminBot, query));
+}
 
 // =========================
 // /start с реферальной ссылкой
@@ -1091,10 +1262,10 @@ bot.on('callback_query', async (query) => {
 bot.onText(/^\/start(.*)$/, (msg, match) => {
     const chatId = msg.chat.id;
     const userId = msg.from.id;
-    const name = esc(msg.from.first_name || 'друг');
+    const name = msg.from.first_name || 'друг';
     const param = (match[1] || '').trim();
 
-    addUser(chatId);
+    addUser(userId);
     delete userStates[chatId];
 
     if (param && param.startsWith('ref_')) {
@@ -1106,6 +1277,9 @@ bot.onText(/^\/start(.*)$/, (msg, match) => {
                 ref.invited.push(userId);
                 refs[referrerId] = ref;
                 saveRefs(refs);
+                // Реферальная скидка 5% реально применяется к следующей заявке обоих.
+                setDiscount(userId, 5, 'ref', 'REF5');
+                setDiscount(referrerId, 5, 'ref', 'REF5');
                 safeSend(referrerId,
                     '🎉 <b>ПО ТВОЕЙ ССЫЛКЕ ПРИШЁЛ ДРУГ!</b>\n\n' +
                     '👤 ID: <code>' + esc(userId) + '</code>\n' +
@@ -1132,7 +1306,7 @@ bot.onText(/^\/start(.*)$/, (msg, match) => {
         return;
     }
 
-    safeSend(chatId, t(userId, 'welcome', { name: name }), { parse_mode: 'HTML', ...mainMenu(userId) });
+    safeSend(chatId, t(userId, 'welcome', { name: esc(name) }), { parse_mode: 'HTML', ...mainMenu(userId) });
 });
 
 // =========================
@@ -1170,7 +1344,7 @@ function showProfile(chatId, userId, firstName, username) {
         '📋 Заявок: <b>' + apps.length + '</b>\n' +
         '   🆕 ' + newA + ' | 🔨 ' + workA + ' | ✅ ' + doneA + '\n\n' +
         '👥 Приглашено: <b>' + myRef.invited.length + '</b>\n\n' +
-        '🔗 <b>Реф-ссылка:</b>\n<code>t.me/SoloMenStudiosBot?start=' + esc(myRef.code) + '</code>',
+        '🔗 <b>Реф-ссылка:</b>\n<code>t.me/' + esc(BOT_USERNAME) + '?start=' + esc(myRef.code) + '</code>',
         { parse_mode: 'HTML', ...backMenu(userId) }
     );
 }
@@ -1195,7 +1369,7 @@ function showRef(chatId, userId) {
     safeSend(chatId,
         '🔗 <b>ТВОЯ РЕФЕРАЛЬНАЯ ССЫЛКА</b>\n\n' +
         '━━━━━━━━━━━━━━\n' +
-        '<code>t.me/SoloMenStudiosBot?start=' + esc(myRef.code) + '</code>\n' +
+        '<code>t.me/' + esc(BOT_USERNAME) + '?start=' + esc(myRef.code) + '</code>\n' +
         '━━━━━━━━━━━━━━\n\n' +
         '📌 Отправь другу.\n' +
         '🎁 Когда он зайдёт — <b>ты получишь скидку 5%</b>.\n\n' +
@@ -1234,7 +1408,7 @@ bot.onText(/^💬 Написать в поддержку$/, (msg) => {
 // НАВИГАЦИЯ
 // =========================
 
-bot.onText(/^🏠 Главное меню\.$/, (msg) => {
+bot.onText(/^🏠 Главное меню\.?$/, (msg) => {
     delete userStates[msg.chat.id];
     safeSend(msg.chat.id, t(msg.chat.id, 'menuBtn'), { parse_mode: 'HTML', ...mainMenu(msg.chat.id) });
 });
@@ -1316,8 +1490,13 @@ bot.onText(/^📋 Оставить заявку$/, (msg) => {
 
 bot.onText(/^\/cancel$/, (msg) => {
     const chatId = msg.chat.id;
-    if (userStates[chatId]) {
-        delete userStates[chatId];
+    const userId = msg.from.id;
+    const hadUser = !!userStates[chatId];
+    // В одноботовом режиме здесь же отменяем и админский шаг.
+    const hadAdmin = !adminBot && !!adminStates[userId];
+    delete userStates[chatId];
+    if (!adminBot) delete adminStates[userId];
+    if (hadUser || hadAdmin) {
         safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(chatId) });
     } else {
         safeSend(chatId, t(chatId, 'noActiveOrder'), { parse_mode: 'HTML', ...mainMenu(chatId) });
@@ -1348,19 +1527,22 @@ function cryptoRequest(method, data) {
                 catch (e) { reject(e); }
             });
         });
+        req.setTimeout(15000, () => {
+            req.destroy(new Error('CryptoBot timeout'));
+        });
         req.on('error', reject);
         req.write(body);
         req.end();
     });
 }
 
-async function createInvoice(amount, description) {
+async function createInvoice(amount, description, payload) {
     try {
         const result = await cryptoRequest('createInvoice', {
             asset: 'USDT',
             amount: String(amount),
             description: description,
-            payload: 'order_' + Date.now(),
+            payload: payload || ('order_' + Date.now()),
             expires_in: 3600
         });
         if (result.ok && result.result) return result.result;
@@ -1388,12 +1570,178 @@ function getPriceForService(service) {
 }
 
 // =========================
+// АДМИНСКИЕ ТЕКСТОВЫЕ ШАГИ (ответ, рассылка, промокоды, админы)
+// =========================
+
+async function handleAdminState(sourceBot, msg) {
+    const chatId = msg.chat.id;
+    const userId = msg.from.id;
+    const text = msg.text || '';
+    const state = adminStates[userId];
+    if (!state || !isAdmin(userId)) return false;
+    const send = (to, body, options) => safeSendVia(sourceBot, to, body, options);
+
+    // АДМИН — ОТВЕТ КЛИЕНТУ
+    if (state.step === 'admin_reply') {
+        const clientId = state.clientId;
+        const sent = await safeSend(clientId,
+            '💬 <b>ОТВЕТ ОТ SOLO_MEN STUDIOS</b>\n\n' +
+            '━━━━━━━━━━━━━━\n' +
+            esc(clampText(text, 3500)) + '\n' +
+            '━━━━━━━━━━━━━━',
+            { parse_mode: 'HTML' }
+        );
+        if (sent) {
+            send(chatId, '✅ <b>Отправлено клиенту</b> <code>' + esc(clientId) + '</code>', { parse_mode: 'HTML', ...adminMenu() });
+            addLog('Ответ клиенту ' + clientId, msg.from.first_name || 'Админ');
+        } else {
+            send(chatId, '❌ <b>Не удалось отправить.</b> Возможно, клиент заблокировал бота.', { parse_mode: 'HTML', ...adminMenu() });
+        }
+        delete adminStates[userId];
+        return true;
+    }
+
+    // АДМИН — РАССЫЛКА
+    if (state.step === 'broadcast_text') {
+        const allUsers = loadUsers();
+        delete adminStates[userId]; // чтобы следующее сообщение не запустило рассылку повторно
+        await send(chatId, '📢 <b>Рассылка на ' + allUsers.length + ' пользователей...</b>', { parse_mode: 'HTML' });
+        let sent = 0, failed = 0;
+        for (const uId of allUsers) {
+            try {
+                const ok = await safeSend(uId, esc(clampText(text, 3500)), { parse_mode: 'HTML' });
+                if (ok) sent++; else failed++;
+                await new Promise(r => setTimeout(r, 1500));
+            } catch (e) { failed++; }
+        }
+        addLog('Рассылка: ' + sent + '/' + allUsers.length, msg.from.first_name || 'Админ');
+        send(chatId,
+            '✅ <b>РАССЫЛКА ЗАВЕРШЕНА</b>\n\n' +
+            '━━━━━━━━━━━━━━\n' +
+            '📨 Отправлено: <b>' + sent + '</b>\n' +
+            '❌ Ошибок: <b>' + failed + '</b>\n' +
+            '👥 Всего: <b>' + allUsers.length + '</b>',
+            { parse_mode: 'HTML', ...adminMenu() }
+        );
+        return true;
+    }
+
+    // АДМИН — СОЗДАНИЕ ПРОМОКОДА (шаг 1: код)
+    if (state.step === 'promo_code') {
+        const code = text.toUpperCase().replace(/\s/g, '');
+        if (code.length < 3 || code.length > 20) {
+            send(chatId, '❌ Код должен быть 3-20 символов. Попробуй снова:');
+            return true;
+        }
+        state.promoCode = code;
+        state.step = 'promo_discount';
+        send(chatId, '➕ <b>Шаг 2 из 2</b>\n\nНапиши скидку в % (1–100):', { parse_mode: 'HTML' });
+        return true;
+    }
+
+    // АДМИН — скидка промокода (шаг 2)
+    if (state.step === 'promo_discount') {
+        const discount = parseInt(text);
+        if (!discount || discount < 1 || discount > 100) {
+            send(chatId, '❌ Введи число от 1 до 100.');
+            return true;
+        }
+        const promos = loadPromos();
+        if (promos[state.promoCode]) {
+            send(chatId, '❌ Промокод с таким кодом уже существует.', promosMenu());
+            delete adminStates[userId];
+            return true;
+        }
+        promos[state.promoCode] = {
+            discount,
+            created: new Date().toISOString(),
+            createdBy: msg.from.first_name || 'Админ',
+            uses: 0,
+            active: true
+        };
+        savePromos(promos);
+        addLog('Промокод создан: ' + state.promoCode + ' (' + discount + '%)', msg.from.first_name || 'Админ');
+        send(chatId,
+            '✅ <b>ПРОМОКОД СОЗДАН</b>\n\n' +
+            '━━━━━━━━━━━━━━\n' +
+            '🎁 Код: <b>' + esc(state.promoCode) + '</b>\n' +
+            '💰 Скидка: <b>' + discount + '%</b>\n' +
+            '👤 Создал: ' + esc(msg.from.first_name || 'Админ') + '\n' +
+            '━━━━━━━━━━━━━━',
+            { parse_mode: 'HTML', ...promosMenu() }
+        );
+        delete adminStates[userId];
+        return true;
+    }
+
+    // АДМИН — РЕДАКТИРОВАНИЕ ПРОМОКОДА
+    if (state.step === 'promo_edit_discount') {
+        const discount = parseInt(text);
+        if (!discount || discount < 1 || discount > 100) {
+            send(chatId, '❌ Введи число от 1 до 100.');
+            return true;
+        }
+        const promos = loadPromos();
+        if (promos[state.promoCode]) {
+            promos[state.promoCode].discount = discount;
+            savePromos(promos);
+            addLog('Промокод ' + state.promoCode + ' → ' + discount + '%', msg.from.first_name || 'Админ');
+            send(chatId,
+                '✅ <b>ПРОМОКОД ОБНОВЛЁН</b>\n\n' +
+                '🎁 ' + esc(state.promoCode) + ' → <b>' + discount + '%</b>\n' +
+                '👤 ' + esc(msg.from.first_name || 'Админ'),
+                { parse_mode: 'HTML', ...promosMenu() }
+            );
+        } else {
+            send(chatId, '❌ Промокод не найден.', promosMenu());
+        }
+        delete adminStates[userId];
+        return true;
+    }
+
+    // АДМИН — ДОБАВЛЕНИЕ ID АДМИНА
+    if (state.step === 'admin_add_id') {
+        if (!isSuperAdmin(userId)) {
+            send(chatId, '❌ Только супер-админ может добавлять.');
+            delete adminStates[userId];
+            return true;
+        }
+        const newId = parseInt(text.trim());
+        if (!newId || isNaN(newId) || newId < 100000) {
+            send(chatId, '❌ Введи корректный ID (только цифры, от 100000).');
+            return true;
+        }
+        const admins = loadAdmins();
+        if (admins.includes(newId)) {
+            send(chatId, '❌ Этот ID уже админ.', adminsMenu());
+            delete adminStates[userId];
+            return true;
+        }
+        admins.push(newId);
+        saveAdmins(admins);
+        addLog('Админ добавлен: ' + newId, msg.from.first_name || 'Супер-админ');
+        send(chatId,
+            '✅ <b>АДМИН ДОБАВЛЕН</b>\n\n' +
+            '🆔 <code>' + esc(newId) + '</code>\n\n' +
+            '📌 Теперь у него есть доступ к <b>👑 Админке</b>.',
+            { parse_mode: 'HTML', ...adminsMenu() }
+        );
+        delete adminStates[userId];
+        return true;
+    }
+
+    return false;
+}
+
+// =========================
 // ОБРАБОТКА СООБЩЕНИЙ
 // =========================
 
 bot.on('message', async (msg) => {
+    if (!msg.from) return;
     const chatId = msg.chat.id;
     const userId = msg.from.id;
+    addUser(userId);
 
     if (msg.contact && userStates[chatId] && userStates[chatId].step === 'contact') {
         msg.text = msg.contact.phone_number || msg.contact.first_name || 'не указано';
@@ -1403,11 +1751,27 @@ bot.on('message', async (msg) => {
 
     if (!text) return;
 
-    if (isCancelText(text) || text === '/cancel') {
+    // Команды и кнопки меню обрабатываются отдельными onText-хендлерами.
+    // Здесь только сбрасываем незавершённый диалог, чтобы текст кнопки не попал в заявку.
+    if (text.startsWith('/')) {
+        if (text.trim().toLowerCase() !== '/cancel') delete userStates[chatId];
+        return;
+    }
+    if (MENU_TEXTS.has(text.trim())) {
         delete userStates[chatId];
+        if (!adminBot) delete adminStates[userId];
+        return;
+    }
+
+    if (isCancelText(text)) {
+        delete userStates[chatId];
+        if (!adminBot) delete adminStates[userId];
         safeSend(chatId, t(chatId, 'cancelled'), { parse_mode: 'HTML', ...mainMenu(chatId) });
         return;
     }
+
+    // В одноботовом режиме админские текстовые шаги обрабатываются здесь же.
+    if (!adminBot && adminStates[userId] && await handleAdminState(bot, msg)) return;
 
     if (!userStates[chatId]) {
         const service = detectService(text);
@@ -1429,6 +1793,7 @@ bot.on('message', async (msg) => {
         if (promo && promo.active && !expired && !exhausted) {
             promos[code].uses++;
             savePromos(promos);
+            setDiscount(userId, promo.discount, 'promo', code);
             safeSend(chatId, t(chatId, 'promoOk', { code: esc(code), discount: promos[code].discount }), { parse_mode: 'HTML', ...mainMenu(chatId) });
         } else {
             safeSend(chatId, t(chatId, 'promoNotFound'), { parse_mode: 'HTML', ...mainMenu(chatId) });
@@ -1442,11 +1807,11 @@ bot.on('message', async (msg) => {
     // =========================
     if (state.step === 'support_msg') {
         const tickets = loadTickets();
-        const ticketId = Date.now().toString().slice(-6);
+        const ticketId = genId();
         tickets.push({
             id: ticketId, userId, name: msg.from.first_name || 'Клиент',
             username: msg.from.username ? '@' + msg.from.username : 'без username',
-            message: text, status: 'open', created: new Date().toISOString()
+            message: clampText(text, 2000), status: 'open', created: new Date().toISOString()
         });
         saveTickets(tickets);
 
@@ -1466,7 +1831,7 @@ bot.on('message', async (msg) => {
             ]
         };
 
-        safeSend(SUPER_ADMIN_ID, adminText, { parse_mode: 'HTML', reply_markup: keyboard });
+        notifyAdmin(adminText, { parse_mode: 'HTML', reply_markup: keyboard });
         safeSend(chatId, t(chatId, 'supportSent'), { parse_mode: 'HTML', ...mainMenu(chatId) });
         delete userStates[chatId];
         return;
@@ -1476,7 +1841,7 @@ bot.on('message', async (msg) => {
     // ЗАЯВКА — СВОЕ ОПИСАНИЕ
     // =========================
     if (state.step === 'desc_custom') {
-        state.desc = text;
+        state.desc = clampText(text, 1000);
         state.step = 'budget';
         safeSend(chatId, t(chatId, 'orderStep3'), { parse_mode: 'HTML', ...orderBudgetKeyboard() });
         return;
@@ -1537,173 +1902,35 @@ bot.on('message', async (msg) => {
         return;
     }
 
-    // =========================
-    // АДМИН — ОТВЕТ КЛИЕНТУ
-    // =========================
-    if (state.step === 'admin_reply' && isAdmin(chatId)) {
-        const clientId = state.clientId;
-        try {
-            await safeSend(clientId,
-                '💬 <b>ОТВЕТ ОТ SOLO_MEN STUDIOS</b>\n\n' +
-                '━━━━━━━━━━━━━━\n' +
-                esc(text) + '\n' +
-                '━━━━━━━━━━━━━━',
-                { parse_mode: 'HTML' }
-            );
-            safeSend(chatId, '✅ <b>Отправлено клиенту</b> <code>' + esc(clientId) + '</code>', { parse_mode: 'HTML', ...adminMenu() });
-            addLog('Ответ клиенту ' + clientId, msg.from.first_name || 'Админ');
-        } catch (e) {
-            safeSend(chatId, '❌ Не удалось: ' + e.message);
-        }
-        delete userStates[chatId];
-        return;
-    }
-
-    // =========================
-    // АДМИН — РАССЫЛКА
-    // =========================
-    if (state.step === 'broadcast_text' && isAdmin(chatId)) {
-        const allUsers = loadUsers();
-        await safeSend(chatId, '📢 <b>Рассылка на ' + allUsers.length + ' пользователей...</b>', { parse_mode: 'HTML' });
-        let sent = 0, failed = 0;
-        for (const uId of allUsers) {
-            try {
-                const ok = await safeSend(uId, esc(text), { parse_mode: 'HTML' });
-                if (ok) sent++; else failed++;
-                await new Promise(r => setTimeout(r, 1500));
-            } catch (e) { failed++; }
-        }
-        addLog('Рассылка: ' + sent + '/' + allUsers.length, msg.from.first_name || 'Админ');
-        safeSend(chatId,
-            '✅ <b>РАССЫЛКА ЗАВЕРШЕНА</b>\n\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '📨 Отправлено: <b>' + sent + '</b>\n' +
-            '❌ Ошибок: <b>' + failed + '</b>\n' +
-            '👥 Всего: <b>' + allUsers.length + '</b>',
-            { parse_mode: 'HTML', ...adminMenu() }
-        );
-        delete userStates[chatId];
-        return;
-    }
-
-    // =========================
-    // АДМИН — СОЗДАНИЕ ПРОМОКОДА (шаг 1: код)
-    // =========================
-    if (state.step === 'promo_code' && isAdmin(chatId)) {
-        const code = text.toUpperCase().replace(/\s/g, '');
-        if (code.length < 3 || code.length > 20) {
-            safeSend(chatId, '❌ Код должен быть 3-20 символов. Попробуй снова:');
-            return;
-        }
-        state.promoCode = code;
-        state.step = 'promo_discount';
-        safeSend(chatId, '➕ <b>Шаг 2 из 2</b>\n\nНапиши скидку в % (1–100):', { parse_mode: 'HTML' });
-        return;
-    }
-
-    // АДМИН — скидка промокода (шаг 2)
-    if (state.step === 'promo_discount' && isAdmin(chatId)) {
-        const discount = parseInt(text);
-        if (!discount || discount < 1 || discount > 100) {
-            safeSend(chatId, '❌ Введи число от 1 до 100.');
-            return;
-        }
-        const promos = loadPromos();
-        if (promos[state.promoCode]) {
-            safeSend(chatId, '❌ Промокод с таким кодом уже существует.', promosMenu());
-            delete userStates[chatId];
-            return;
-        }
-        promos[state.promoCode] = {
-            discount,
-            created: new Date().toISOString(),
-            createdBy: msg.from.first_name || 'Админ',
-            uses: 0,
-            active: true
-        };
-        savePromos(promos);
-        addLog('Промокод создан: ' + state.promoCode + ' (' + discount + '%)', msg.from.first_name || 'Админ');
-        safeSend(chatId,
-            '✅ <b>ПРОМОКОД СОЗДАН</b>\n\n' +
-            '━━━━━━━━━━━━━━\n' +
-            '🎁 Код: <b>' + esc(state.promoCode) + '</b>\n' +
-            '💰 Скидка: <b>' + discount + '%</b>\n' +
-            '👤 Создал: ' + esc(msg.from.first_name || 'Админ') + '\n' +
-            '━━━━━━━━━━━━━━',
-            { parse_mode: 'HTML', ...promosMenu() }
-        );
-        delete userStates[chatId];
-        return;
-    }
-
-    // =========================
-    // АДМИН — РЕДАКТИРОВАНИЕ ПРОМОКОДА
-    // =========================
-    if (state.step === 'promo_edit_discount' && isAdmin(chatId)) {
-        const discount = parseInt(text);
-        if (!discount || discount < 1 || discount > 100) {
-            safeSend(chatId, '❌ Введи число от 1 до 100.');
-            return;
-        }
-        const promos = loadPromos();
-        if (promos[state.promoCode]) {
-            promos[state.promoCode].discount = discount;
-            savePromos(promos);
-            addLog('Промокод ' + state.promoCode + ' → ' + discount + '%', msg.from.first_name || 'Админ');
-            safeSend(chatId,
-                '✅ <b>ПРОМОКОД ОБНОВЛЁН</b>\n\n' +
-                '🎁 ' + esc(state.promoCode) + ' → <b>' + discount + '%</b>\n' +
-                '👤 ' + esc(msg.from.first_name || 'Админ'),
-                { parse_mode: 'HTML', ...promosMenu() }
-            );
-        } else {
-            safeSend(chatId, '❌ Промокод не найден.', promosMenu());
-        }
-        delete userStates[chatId];
-        return;
-    }
-
-    // =========================
-    // АДМИН — ДОБАВЛЕНИЕ ID АДМИНА
-    // =========================
-    if (state.step === 'admin_add_id' && isAdmin(chatId)) {
-        if (!isSuperAdmin(chatId)) {
-            safeSend(chatId, '❌ Только супер-админ может добавлять.');
-            delete userStates[chatId];
-            return;
-        }
-        const newId = parseInt(text.trim());
-        if (!newId || isNaN(newId) || newId < 100000) {
-            safeSend(chatId, '❌ Введи корректный ID (только цифры, от 100000).');
-            return;
-        }
-        const admins = loadAdmins();
-        if (admins.includes(newId)) {
-            safeSend(chatId, '❌ Этот ID уже админ.', adminsMenu());
-            delete userStates[chatId];
-            return;
-        }
-        admins.push(newId);
-        saveAdmins(admins);
-        addLog('Админ добавлен: ' + newId, msg.from.first_name || 'Супер-админ');
-        safeSend(chatId,
-            '✅ <b>АДМИН ДОБАВЛЕН</b>\n\n' +
-            '🆔 <code>' + esc(newId) + '</code>\n\n' +
-            '📌 Теперь у него есть доступ к <b>👑 Админке</b>.',
-            { parse_mode: 'HTML', ...adminsMenu() }
-        );
-        delete userStates[chatId];
-        return;
-    }
 });
+
+// Отдельный админ-бот: текстовые шаги админов (ответ, рассылка, промокоды, админы).
+if (adminBot) {
+    adminBot.on('message', async (msg) => {
+        if (!msg.from || !msg.text) return;
+        if (msg.text.startsWith('/')) return; // команды обрабатываются в onText-хендлерах
+        if (!isAdmin(msg.from.id)) return;
+        if (adminStates[msg.from.id]) {
+            await handleAdminState(adminBot, msg);
+        }
+    });
+}
 
 // =========================
 // ОШИБКИ
 // =========================
 
-bot.on('polling_error', (error) => {
-    console.log('Polling error:', error.message);
-});
+function bindErrorLogging(instance, label) {
+    instance.on('polling_error', (error) => {
+        console.log((label ? label + ' ' : '') + 'Polling error:', error.message);
+    });
+    instance.on('error', (error) => {
+        console.log((label ? label + ' ' : '') + 'Bot error:', error.message);
+    });
+}
+
+bindErrorLogging(bot, '');
+if (adminBot) bindErrorLogging(adminBot, 'Admin bot:');
 
 process.on('uncaughtException', (error) => {
     console.error('Критическая ошибка:', error);
@@ -1712,3 +1939,52 @@ process.on('uncaughtException', (error) => {
 process.on('unhandledRejection', (error) => {
     console.error('Unhandled rejection:', error);
 });
+
+// =========================
+// ЗАПУСК И ОСТАНОВКА
+// =========================
+
+db.init()
+    .then(() => console.log('Хранилище готово'))
+    .catch((e) => console.error('Ошибка загрузки хранилища:', e.message))
+    .finally(() => {
+        bot.startPolling()
+            .then(() => console.log('Polling запущен'))
+            .catch((e) => console.error('Не удалось запустить polling:', e.message));
+
+        if (adminBot) {
+            adminBot.startPolling()
+                .then(() => console.log('Admin polling запущен'))
+                .catch((e) => console.error('Не удалось запустить admin polling:', e.message));
+        }
+
+        bot.getMe()
+            .then((me) => {
+                if (me && me.username) BOT_USERNAME = me.username;
+            })
+            .catch(() => {});
+
+        if (adminBot) {
+            adminBot.getMe()
+                .then((me) => {
+                    if (me && me.username) console.log('Админ-бот: @' + me.username);
+                })
+                .catch((e) => console.error('Не удалось получить данные админ-бота:', e.message));
+        }
+    });
+
+let shuttingDown = false;
+async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log('Остановка (' + signal + ')...');
+    try { await bot.stopPolling({ cancel: true }); } catch (e) { /* ignore */ }
+    if (adminBot) {
+        try { await adminBot.stopPolling({ cancel: true }); } catch (e) { /* ignore */ }
+    }
+    try { await db.flush(); } catch (e) { /* ignore */ }
+    process.exit(0);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
